@@ -16,6 +16,7 @@ import me.thenano.yamibo.yamibo_app.util.time.currentLocalDateKeyAt
 import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncIdentityGenerator
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncPortabilityPolicy
+import me.thenano.yamibo.yamibo_app.repository.appsync.OperationRecordingSettingsStore
 import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
 
 class BackupRepositoryImpl(
@@ -124,10 +125,7 @@ class BackupRepositoryImpl(
             .filter { scope == PortableSnapshotScope.LocalBackup || (
                 AppSyncPortabilityPolicy.isSettingPortable(it.storageKey) && settingsStore.hasKey(it.storageKey)
             ) }
-            .mapNotNull(::settingToBackup) + enumerateForumReadingModes(settingsStore).map { (key, mode) ->
-            BackupSetting(key, BackupSettingType.Enum, mode)
-        } + (imageReaderModeSyncSnapshot(db) + contentCoverPreferenceSyncSnapshot(db, settingsStore))
-            .map { (key, value) -> BackupSetting(key, BackupSettingType.String, value) }
+            .mapNotNull(::settingToBackup) + snapshotReaderPreferences()
 
         val comicProgress = if (scope == PortableSnapshotScope.AppSync && smartComicOwner != null) {
             smartComicProgressSyncSnapshot(db, smartComicOwner)
@@ -558,21 +556,33 @@ class BackupRepositoryImpl(
         }
     }
 
+    private fun snapshotReaderPreferences(): List<BackupSetting> =
+        enumerateForumReadingModes(settingsStore).map { (key, mode) ->
+            BackupSetting(key, BackupSettingType.Enum, mode)
+        } + (imageReaderModeSyncSnapshot(db) + contentCoverPreferenceSyncSnapshot(db, settingsStore))
+            .map { (key, value) -> BackupSetting(key, BackupSettingType.String, value) }
+
     private fun restoreSnapshot(
         plan: RestorePlan,
         mode: BackupRepository.RestoreMode,
     ): BackupRepository.RestoreSummary {
         val backup = plan.backup
-        val settingsToTouch = if (mode == BackupRepository.RestoreMode.Overwrite) {
-            val registered = settingsRegistries.flatMap { it.exportableSettingItems }
-                .filterNot { shouldSkipSetting(it.storageKey) }
-                .mapNotNull(::settingToBackup)
-            (registered + backup.settings.filterNot { shouldSkipSetting(it.key) })
-                .distinctBy { it.key }
+        val incomingSettings = backup.settings.filterNot { shouldSkipSetting(it.key) }
+        val incomingKeys = incomingSettings.mapTo(hashSetOf()) { it.key }
+        val settingsToClear = if (mode == BackupRepository.RestoreMode.Overwrite) {
+            (settingsRegistries.flatMap { it.exportableSettingItems }.mapNotNull(::settingToBackup) +
+                snapshotReaderPreferences()).distinctBy { it.key }.filter {
+                it.key !in incomingKeys && !shouldSkipSetting(it.key)
+            }
         } else {
-            backup.settings.filterNot { shouldSkipSetting(it.key) }
+            emptyList()
         }
-        val settingsSnapshot = captureSettings(settingsToTouch)
+        // AppSync writes portable settings transactionally and updates the platform store
+        // after commit. Replaying them in the rollback path would enqueue new operations.
+        val settingsSnapshot = captureSettings((settingsToClear + incomingSettings).filter { setting ->
+            settingsStore !is OperationRecordingSettingsStore ||
+                !AppSyncPortabilityPolicy.isSettingPortable(setting.key)
+        })
 
         val categoryIdMap = mutableMapOf<Long, Long>()
         val collectionIdMap = mutableMapOf<Long, Long>()
@@ -583,10 +593,14 @@ class BackupRepositoryImpl(
             db.transaction {
                 if (mode == BackupRepository.RestoreMode.Overwrite) {
                     clearRestorableDataWithinTransaction()
-                    settingsToTouch.forEach { settingsStore.remove(it.key) }
+                    if (settingsStore is OperationRecordingSettingsStore) {
+                        settingsStore.removeSettings(settingsToClear.map { it.key }, "backup:overwrite-settings")
+                    } else {
+                        settingsToClear.forEach { settingsStore.remove(it.key) }
+                    }
                 }
                 restoreFailureInjector?.invoke("after-clear")
-                restoreSettings(backup.settings)
+                restoreSettings(incomingSettings)
                 restoreFailureInjector?.invoke("after-settings")
 
             backup.favorites.categories.forEach { category ->

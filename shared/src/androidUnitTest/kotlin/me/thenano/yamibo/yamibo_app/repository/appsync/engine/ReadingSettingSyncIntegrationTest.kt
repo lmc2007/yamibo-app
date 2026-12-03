@@ -4,6 +4,13 @@ import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import io.github.littlesurvival.dto.value.FormHash
 import io.github.littlesurvival.dto.value.ThreadId
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import me.thenano.yamibo.yamibo_app.repository.BackupRepository
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupRepositoryImpl
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupSetting
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupSettingType
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupStorageProvider
+import me.thenano.yamibo.yamibo_app.repository.backup.YamiboBackupFile
 import me.thenano.yamibo.yamibo_app.Database
 import me.thenano.yamibo.yamibo_app.repository.ContentCoverRepository
 import me.thenano.yamibo.yamibo_app.repository.DetailNoteRepository.TargetType
@@ -122,6 +129,76 @@ class ReadingSettingSyncIntegrationTest {
         }
     }
 
+    @Test
+    fun overwriteBackupRemovesAbsentReaderOverridesAndPublishesOnlyTheFinalRestoredValues() = runBlocking {
+        val remote = MemoryJournalRemote()
+        val binding = SyncAccountBinding("test-account")
+        val retainedThread = ThreadId(42)
+        val removedThread = ThreadId(43)
+        val retainedKey = ImageReaderModeSyncKeys.thread(42, null)
+        val removedKey = ImageReaderModeSyncKeys.thread(43, null)
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { firstDriver ->
+            JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { secondDriver ->
+                val first = Device(firstDriver, binding, remote, "first")
+                val second = Device(secondDriver, binding, remote, "second")
+                first.reader.setThreadMode(retainedThread, null, ReadingMode.SCROLL_CONTINUOUS)
+                first.reader.setThreadMode(removedThread, null, ReadingMode.SCROLL_CONTINUOUS)
+                first.sync()
+                second.sync()
+
+                val backup = first.backup(retainedKey)
+                backup.restoreBackup("fixture", BackupRepository.RestoreMode.Overwrite).getOrThrow()
+                val pending = first.pendingSettingsOperations()
+                assertEquals(setOf(retainedKey, removedKey), pending.map { it.entityId.value }.toSet())
+                assertEquals(2, pending.size)
+                assertEquals(SyncOperationKind.Patch, pending.single { it.entityId.value == retainedKey }.kind)
+                assertEquals(SyncOperationKind.Delete, pending.single { it.entityId.value == removedKey }.kind)
+                first.sync()
+                second.sync()
+                assertEquals(ReadingMode.SINGLE_RTL, second.reader.getThreadMode(retainedThread, null))
+                assertNull(second.reader.getThreadMode(removedThread, null))
+            }
+        }
+    }
+
+    @Test
+    fun overwriteBackupCanClearManyReaderOverridesOnAnotherDevice() = runBlocking {
+        val remote = MemoryJournalRemote()
+        val binding = SyncAccountBinding("test-account")
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { firstDriver ->
+            JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { secondDriver ->
+                val first = Device(firstDriver, binding, remote, "first")
+                val second = Device(secondDriver, binding, remote, "second")
+                val threads = (100..124).map(::ThreadId)
+                threads.forEach { first.reader.setThreadMode(it, null, ReadingMode.SCROLL_CONTINUOUS) }
+                first.sync()
+                second.sync()
+                first.backup(ImageReaderModeSyncKeys.thread(42, null))
+                    .restoreBackup("fixture", BackupRepository.RestoreMode.Overwrite).getOrThrow()
+                first.sync()
+                second.sync()
+                threads.forEach { assertNull(second.reader.getThreadMode(it, null)) }
+            }
+        }
+    }
+
+    @Test
+    fun failedBackupRestoreDoesNotQueueACompensatingSettingsChange() = runBlocking {
+        val remote = MemoryJournalRemote()
+        val binding = SyncAccountBinding("test-account")
+        val thread = ThreadId(42)
+        val key = ImageReaderModeSyncKeys.thread(42, null)
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { driver ->
+            val device = Device(driver, binding, remote, "first")
+            device.reader.setThreadMode(thread, null, ReadingMode.SCROLL_CONTINUOUS)
+            device.sync()
+            val backup = device.backup(key) { stage -> check(stage != "after-settings") }
+            assertTrue(backup.restoreBackup("fixture", BackupRepository.RestoreMode.Overwrite).isFailure)
+            assertEquals(ReadingMode.SCROLL_CONTINUOUS, device.reader.getThreadMode(thread, null))
+            assertTrue(device.pendingSettingsOperations().isEmpty())
+        }
+    }
+
     private class Device(
         driver: JdbcSqliteDriver,
         private val binding: SyncAccountBinding,
@@ -141,6 +218,27 @@ class ReadingSettingSyncIntegrationTest {
         val covers = ContentCoverRepositoryImpl(db, settings)
         val notes = DetailNoteRepositoryImpl(db, recorder)
         private val engine = OperationSyncEngine(store, remote, state, nowMillis = { 100L }, ownerId = { name })
+
+        fun pendingSettingsOperations() = store.pendingOperations().filter { it.domainId.value == "settings" }
+
+        fun backup(key: String, injectFailure: ((String) -> Unit)? = null): BackupRepositoryImpl {
+            val file = YamiboBackupFile(appVersionCode = 1, createdAt = 1L, settings = listOf(
+                BackupSetting(key, BackupSettingType.String, ReadingMode.SINGLE_RTL.name),
+            ))
+            val fixture = object : BackupStorageProvider {
+                override suspend fun readBackupFile(sourceUri: String) =
+                    Result.success(Json.encodeToString(YamiboBackupFile.serializer(), file).encodeToByteArray())
+                override suspend fun getSelectedFolderLabel(): String? = null
+                override suspend fun setSelectedFolder(uri: String): Result<Unit> = error("Read-only fixture")
+                override suspend fun writeBackupFile(fileName: String, bytes: ByteArray): Result<BackupRepository.BackupFileInfo> =
+                    error("Read-only fixture")
+                override suspend fun listBackupFiles() = emptyList<BackupRepository.BackupFileInfo>()
+                override suspend fun getBackupStorageBytes() = 0L
+                override suspend fun deleteBackupFile(fileInfo: BackupRepository.BackupFileInfo): Result<Unit> =
+                    error("Read-only fixture")
+            }
+            return BackupRepositoryImpl(db, settings, emptyList(), fixture, 1, injectFailure)
+        }
 
         suspend fun sync() {
             val result = engine.synchronize(binding, FormHash("test-form-hash"))

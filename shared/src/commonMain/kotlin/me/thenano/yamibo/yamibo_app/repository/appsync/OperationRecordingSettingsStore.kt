@@ -5,7 +5,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import me.thenano.yamibo.yamibo_app.Database
+import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncDomainId
+import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncEntityId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKind
+import me.thenano.yamibo.yamibo_app.store.appsync.LocalSyncOperationDraft
 import me.thenano.yamibo.yamibo_app.store.settings.SettingsStore
 import me.thenano.yamibo.yamibo_app.store.settings.SettingsStoreChangeSource
 
@@ -49,26 +52,39 @@ internal class OperationRecordingSettingsStore(
         delegate.putBoolean(key, value)
     }
 
-    override fun remove(key: String) {
-        if (isAppSyncLocalOnlySetting(key)) {
-            delegate.remove(key)
-            return
-        }
+    override fun remove(key: String) = removeSettings(listOf(key), confirmedScope = null)
+
+    internal fun removeSettings(keys: List<String>, confirmedScope: String?) {
+        val (localKeys, syncKeys) = keys.distinct().partition(::isAppSyncLocalOnlySetting)
+        localKeys.forEach(delegate::remove)
+        if (syncKeys.isEmpty()) return
         db.transaction {
-            val existing = db.appSyncOperationQueries.getSyncSettingValue(key).executeAsOneOrNull()
-            if (existing == null && !delegate.hasKey(key)) return@transaction
-            db.appSyncOperationQueries.recordKnownSyncSettingKey(key)
-            recorder.record(
-                domain = "settings",
-                entityId = key,
-                kind = SyncOperationKind.Delete,
-                fields = mapOf("type" to (existing?.type ?: "string"), "value" to null),
-                entityGeneration = recorder.currentGeneration("settings", key),
-            ) {
-                db.appSyncOperationQueries.deleteSyncSettingValue(key)
+            val queries = db.appSyncOperationQueries
+            val drafts = syncKeys.mapNotNull { key ->
+                val existing = queries.getSyncSettingValue(key).executeAsOneOrNull()
+                if (existing == null && !delegate.hasKey(key)) return@mapNotNull null
+                LocalSyncOperationDraft(
+                    domainId = SyncDomainId("settings"),
+                    entityId = SyncEntityId(key),
+                    entityGeneration = recorder.currentGeneration("settings", key),
+                    kind = SyncOperationKind.Delete,
+                    fields = mapOf("type" to (existing?.type ?: "string"), "value" to null),
+                )
+            }
+            if (drafts.isEmpty()) return@transaction
+            val clearProjection = {
+                drafts.forEach { draft ->
+                    queries.recordKnownSyncSettingKey(draft.entityId.value)
+                    queries.deleteSyncSettingValue(draft.entityId.value)
+                }
+            }
+            if (confirmedScope == null) {
+                recorder.recordBatch(drafts) { clearProjection() }
+            } else {
+                recorder.recordAuthorizedDeleteBatch(drafts, confirmedScope) { clearProjection() }
             }
             afterCommit {
-                delegate.remove(key)
+                drafts.forEach { delegate.remove(it.entityId.value) }
                 AppSyncScalarSettingsProjection.notifyChanged()
             }
         }
