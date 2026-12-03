@@ -71,7 +71,9 @@ internal class OperationReducer(
 
         operations
             .distinctBy { it.operationId }
-            .sortedBy { it.operationId }
+            // Replay creation before other operations on the same generation, irrespective of
+            // the device IDs. Field conflicts within a generation still use the causal comparison.
+            .sortedWith(compareBy({ it.entityGeneration }, { it.kind != SyncOperationKind.Put }, { it.operationId }))
             .forEach { operation ->
                 val contract = registry.contractFor(operation.domainId)
                 val validationFailure = registry.validationFailure(operation)
