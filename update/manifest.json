@@ -1,8 +1,8 @@
 {
   "channel": "stable",
-  "versionName": "0.10.1",
-  "versionCode": 24,
+  "versionName": "0.1.0",
+  "versionCode": 25,
   "isReady": false,
-  "releaseNotes": "automate daily sign-in in background",
+  "releaseNotes": "add cancellable task removal and batch content management",
   "assets": []
 }

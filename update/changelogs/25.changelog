@@ -1,0 +1,88 @@
+# stable-0.1.0
+
+新增 :
+- add cancellable task removal and batch content management
+- add an app-store-only release scope
+- upload the signed iOS build from the release workflow
+- add a signed TestFlight upload workflow
+- publish unsigned iOS IPA alongside APK
+
+修复 :
+- theme multi-select controls and make rows selectable
+- restore both footer actions in the two-row move picker
+- give the move confirmation a full-width touch target
+- keep thread pages readable and retry missing images on demand
+- recover iOS homepage when network access returns
+- keep retry visible on page load errors
+- remove the image reader side-seek gesture
+- use the app Documents folder for downloads and backups
+- scope pagination back handlers to their screen
+- keep the list page when leaving a thread
+- publish both iOS IPAs without bumping the version
+- convert remaining Traditional characters in Simplified copy
+- remove the app-store-only scope
+- read Xcode p12 files with legacy OpenSSL
+- send a browser user agent for forum images
+- synchronize WebKit cookies and bound login loading
+- require long press before side-slider seeking
+
+更改 :
+- use a type-safe screen identifier
+- remove the combined TestFlight upload script
+
+其他 :
+- Show cloud availability inline on profile and settings entries
+- Preload adjacent manga pages, preserve swipe previews and open the original thread
+- Use the board reading mode when opening threads throughout the app
+- Keep reverse strip swipes anchored and reset chapter history in one transaction
+- Fix bidirectional manga chapter reading and chapter progress actions
+- Add local crash reports and recovery dialogs on Android and iOS
+- Align forum header actions and cache loading gradients
+- Share the app palette to fix the manga reader overlay crash
+- Reduce reader frame work and restore cached thread transitions
+- Move reader download controls into component packages
+- Document measured Reader frame delays and cache write costs against tag 12
+- Avoid repeat cover queries and unnecessary reader scroll observers
+- Restore the current reading position when returning to an open reader
+- Recognize printed volume extras in smart comic chapter titles
+- Reduce work while opening and scrolling the reader
+- Remove unsupported retry deadline from reader acceptance docs
+- Record November 26 iOS reader validation results and remaining coverage
+- Record reader acceptance by Android build and remaining platform checks
+- Restore precise positions and limit work when opening a reader
+- Recover offline downloads and safely reuse saved reader images
+- Preserve reader anchors across local backups and history replay
+- Share offline reader content by post and repair damaged legacy downloads
+- Restore the English reader plan and record the iPhone first-open comparison
+- Wait for reader content before anchoring end-of-page actions
+- Document first reader interoperability results and outstanding acceptance cases
+- Open local reader pages without scanning the library and verify complete comic catalogs
+- Preserve complete reader downloads on partial refresh and retry missing images
+- Open downloaded chapters across readers and preserve smart comic works
+- Resume readers by floor and image across forum views and share pending loads
+- Share ordered reader image sources with offline downloads
+- Add per-forum reading modes and automatic manga chapter catalogs
+- Sync validation delivery and subagent reasoning rules
+- Clarify UI reference checks, delivery authorization and subagent ownership
+- Temporarily disable cloud sync while preserving local data
+- Group new branches by release line and version
+- Preserve download selection and expose the active navigation screen
+- Repair individual offline images and preserve partial chapters across restart
+- Pack downloaded images in CBZ archives and batch catalog operations
+- Document forum reading defaults and Smart Comic planning
+- Refine long-press selection and animate inline download panels
+- Scroll the reader from the progress track before long-press seek
+- Group downloaded pages into inline panels and theme removal feedback
+- reduce picker button size while preserving touch targets
+- Revert the full-width favorite move confirmation layout
+- Fix dark theme contrast for link resolution and highlighted post text
+- Keep home network recovery private to the home screen
+- Keep the home skeleton visible while iOS waits to reconnect
+- Preserve space for the inline error message at large text sizes
+- Wait for iOS connectivity and refresh cached home content
+- Keep error-card actions visible in compact layouts
+- prepare stable 0.1.0 (12)
+- Validate forum pages before caching
+- Fix blank forum pages from incomplete cache
+- write the 0.0.10 build 12 notes
+- bump the build number to 12
