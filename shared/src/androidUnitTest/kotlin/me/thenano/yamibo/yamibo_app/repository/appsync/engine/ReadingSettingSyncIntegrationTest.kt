@@ -306,6 +306,23 @@ class ReadingSettingSyncIntegrationTest {
         }
     }
 
+    @Test
+    fun retryFindsAnUnverifiedJournalBeforeWritingAgain() = runBlocking {
+        val remote = MemoryJournalRemote()
+        val binding = SyncAccountBinding("test-account")
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { driver ->
+            val device = Device(driver, binding, remote, "first")
+            device.reader.setThreadMode(ThreadId(42), null, ReadingMode.SCROLL_CONTINUOUS)
+            remote.loseNextAcknowledgement = true
+
+            assertIs<OperationSyncResult.RetryScheduled>(device.syncOnce())
+            assertEquals(1, device.pendingSettingsOperations().size)
+
+            device.sync()
+            assertEquals(listOf(false, true), remote.discoveryRequests)
+        }
+    }
+
     private class Device(
         driver: JdbcSqliteDriver,
         private val binding: SyncAccountBinding,
@@ -351,8 +368,10 @@ class ReadingSettingSyncIntegrationTest {
             return BackupRepositoryImpl(db, settings, emptyList(), fixture, 1, injectFailure)
         }
 
+        suspend fun syncOnce() = engine.synchronize(binding, FormHash("test-form-hash"))
+
         suspend fun sync() {
-            val result = engine.synchronize(binding, FormHash("test-form-hash"))
+            val result = syncOnce()
             assertIs<OperationSyncResult.Converged>(result, "$name sync returned $result")
             assertEquals(emptyList(), store.pendingOperations())
         }
@@ -361,9 +380,17 @@ class ReadingSettingSyncIntegrationTest {
     private class MemoryJournalRemote : AppSyncJournalRemote {
         private val journals = linkedMapOf<SyncReplicaKey, LoadedAppSyncJournal>()
         private var revision = 0
+        var loseNextAcknowledgement = false
+        val discoveryRequests = mutableListOf<Boolean>()
+        private var hiddenReplica: SyncReplicaKey? = null
 
-        override suspend fun loadJournals(accountBinding: SyncAccountBinding, forceDiscovery: Boolean) =
-            AppSyncJournalLoadResult.Success(journals.values.filter { it.payload.accountBinding == accountBinding })
+        override suspend fun loadJournals(accountBinding: SyncAccountBinding, forceDiscovery: Boolean): AppSyncJournalLoadResult {
+            discoveryRequests += forceDiscovery
+            if (forceDiscovery) hiddenReplica = null
+            return AppSyncJournalLoadResult.Success(journals.filter { (replica, journal) ->
+                replica != hiddenReplica && journal.payload.accountBinding == accountBinding
+            }.values.toList())
+        }
 
         override suspend fun publishOwnJournal(
             payload: AppSyncJournalPayload,
@@ -375,6 +402,11 @@ class ReadingSettingSyncIntegrationTest {
             assertEquals(previous?.fingerprint, expectedFingerprint)
             val journal = LoadedAppSyncJournal(previous?.remoteId ?: "${journals.size + 1}", "${++revision}", payload)
             journals[replica] = journal
+            if (loseNextAcknowledgement) {
+                loseNextAcknowledgement = false
+                hiddenReplica = replica
+                return AppSyncJournalPublishResult.Unknown("Published journal is missing from the cached index")
+            }
             return AppSyncJournalPublishResult.Verified(journal)
         }
     }

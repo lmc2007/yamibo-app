@@ -53,6 +53,28 @@ class YamiboAppSyncJournalRemoteTest {
         assertNull(applied.entities.values.single().fields["value"])
     }
 
+    @Test
+    fun forumAcknowledgementWithStaleJournalLeavesReaderOverridePendingForRetry() = runBlocking {
+        val provider = MemoryBlogProvider()
+        val writer = remote(provider)
+        val formHash = FormHash("test-form")
+        val set = operation(1, SyncOperationKind.Put, "SCROLL_CONTINUOUS")
+        val first = assertIs<AppSyncJournalPublishResult.Verified>(
+            writer.publishOwnJournal(payload(listOf(set)), null, formHash),
+        )
+        val reset = operation(2, SyncOperationKind.Delete, null)
+        val update = payload(listOf(set, reset))
+        provider.ignoreNextWrite = true
+        assertIs<AppSyncJournalPublishResult.Unknown>(
+            writer.publishOwnJournal(update, first.journal.fingerprint, formHash),
+        )
+        val retry = assertIs<AppSyncJournalPublishResult.Verified>(
+            writer.publishOwnJournal(update, first.journal.fingerprint, formHash),
+        )
+        assertEquals(first.journal.remoteId, retry.journal.remoteId)
+        assertEquals(listOf(set, reset), retry.journal.payload.operations)
+    }
+
     private fun remote(provider: AppSyncBlogProvider) = YamiboAppSyncJournalRemote(provider, MemoryBlogStore())
 
     private val account = SyncAccountBinding("test-account")
@@ -80,6 +102,7 @@ class YamiboAppSyncJournalRemoteTest {
         private val category = BlogPageClassInfo(AppSyncCloudConfigDefaults.BLOG_CLASS_NAME, BlogClassId(1))
         private val posts = linkedMapOf<BlogId, AppSyncBlogWriteRequest>()
         private var nextId = 1
+        var ignoreNextWrite = false
 
         override suspend fun fetchMyBlogs(blogClassId: BlogClassId?, page: Int): AppSyncCloudResult<UserSpaceBlogPage> =
             AppSyncCloudResult.VerifiedSuccess(UserSpaceBlogPage(
@@ -103,7 +126,8 @@ class YamiboAppSyncJournalRemoteTest {
 
         override suspend fun submitBlog(request: AppSyncBlogWriteRequest): AppSyncCloudResult<AppSyncPostAcknowledgement> {
             val id = request.blogId ?: BlogId(nextId++)
-            posts[id] = request
+            if (!ignoreNextWrite) posts[id] = request
+            ignoreNextWrite = false
             return AppSyncCloudResult.VerifiedSuccess(AppSyncPostAcknowledgement(null, listOf(id)))
         }
 

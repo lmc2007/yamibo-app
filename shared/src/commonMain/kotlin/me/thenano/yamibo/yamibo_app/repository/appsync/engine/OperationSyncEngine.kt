@@ -343,16 +343,22 @@ internal class OperationSyncEngine(
         val uploadedOperations = linkedMapOf<SyncOperationId, SyncOperation>()
 
         repeat(maxAttempts) { attemptIndex ->
-            val requestedForcedDiscovery = forceDiscovery && attemptIndex == 0
             val pendingBeforeLoad = store.pendingOperations()
+            // The previous write may have reached the provider without updating its index.
+            val unverifiedIds = pendingBeforeLoad.mapTo(hashSetOf()) { it.operationId }
+            val retryingUnverifiedWrite = unverifiedIds.isNotEmpty() && store.allOutboxOperations().any { (op, lifecycle) ->
+                lifecycle == AppSyncOperationLifecycle.PublishedUnverified && op.operationId in unverifiedIds
+            }
             val legacyMigrationCandidate = legacyClassifier.classify(
                 pendingBeforeLoad,
                 verifiedRemoteOperationIds = emptySet(),
                 authoritativeAbsence = false,
             ).any { it.requiresRecovery }
+            val requestedForcedDiscovery = (forceDiscovery && attemptIndex == 0) ||
+                legacyMigrationCandidate || retryingUnverifiedWrite
             val initialLoad = remote.loadJournals(
                 accountBinding,
-                forceDiscovery = requestedForcedDiscovery || legacyMigrationCandidate,
+                forceDiscovery = requestedForcedDiscovery,
             )
             val authoritativeLoad = if (
                 detectEmptyCloud &&
