@@ -1,25 +1,40 @@
 package me.thenano.yamibo.yamibo_app.repository.appsync.remote
 
+import io.github.littlesurvival.dto.value.FormHash
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
+import io.ktor.client.engine.mock.toByteArray
+import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.runBlocking
 import me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncJournalLoadResult
+import me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncJournalPublishResult
+import me.thenano.yamibo.yamibo_app.repository.appsync.engine.OperationReducer
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncAccountBinding
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncCausalContext
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncDeviceEpoch
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncDeviceId
+import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncDomainId
+import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncEntityId
+import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperation
+import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKind
+import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationOrigin
+import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncSequence
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncWriterNonce
 import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudAccountRepository
 import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudApiClient
 import me.thenano.yamibo.yamibo_app.repository.settings.AppSettingsRepository
+import me.thenano.yamibo.yamibo_app.repository.settings.ImageReaderModeSyncKeys
+import me.thenano.yamibo.yamibo_app.repository.settings.ReadingMode
 import me.thenano.yamibo.yamibo_app.store.settings.SettingsStore
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertNull
 
 class PanCloudJournalRemoteTest {
 
@@ -66,6 +81,8 @@ class PanCloudJournalRemoteTest {
         val appSettings = AppSettingsRepository(settingsStore)
         val files = mutableListOf<FileEntry>()
         var downloadCount = 0
+        val deletedFiles = mutableListOf<String>()
+        private var uploadCount = 0
 
         val engine = MockEngine { request ->
             when {
@@ -75,13 +92,36 @@ class PanCloudJournalRemoteTest {
                     }
                     respond("""{"success":true,"data":[$items]}""", HttpStatusCode.OK, jsonHeaders)
                 }
+                request.url.encodedPath == "/api/files/upload" && request.method == HttpMethod.Post -> {
+                    val contentType = requireNotNull(request.body.contentType)
+                    assertEquals(ContentType.MultiPart.FormData, contentType.withoutParameters())
+                    val boundary = requireNotNull(contentType.parameter("boundary"))
+                    val parts = request.body.toByteArray().decodeToString().split("--$boundary")
+                    val file = parts.single { it.contains("name=\"file\"") }
+                    val name = file.substringAfter("filename=\"").substringBefore('"')
+                    val content = file.substringAfter("\r\n\r\n").removeSuffix("\r\n")
+                    val parent = parts.single { it.contains("name=\"parent_id\"") }
+                    assertEquals("folder-1", parent.substringAfter("\r\n\r\n").removeSuffix("\r\n"))
+                    check(files.none { it.name == name }) { "Existing file must be deleted before replacement" }
+                    val id = "upload-${++uploadCount}"
+                    files += FileEntry(id, name, uploadCount.toLong(), content)
+                    respond("""{"success":true,"data":{"file_id":"$id","name":"$name","size":${content.length}}}""",
+                        HttpStatusCode.OK, jsonHeaders)
+                }
+                request.url.encodedPath.startsWith("/api/files/") && request.method == HttpMethod.Delete -> {
+                    val id = request.url.encodedPath.removePrefix("/api/files/")
+                    check(files.removeAll { it.id == id }) { "No file to delete: $id" }
+                    deletedFiles += id
+                    respond("""{"success":true}""", HttpStatusCode.OK, jsonHeaders)
+                }
                 request.url.encodedPath.startsWith("/api/files/") &&
-                    request.url.encodedPath.endsWith("/download") -> {
+                    request.url.encodedPath.endsWith("/download") && request.method == HttpMethod.Get -> {
                     val id = request.url.encodedPath
                         .removePrefix("/api/files/")
                         .removeSuffix("/download")
                     downloadCount++
-                    respond(files.firstOrNull { it.id == id }?.content ?: "", HttpStatusCode.OK)
+                    val file = files.single { it.id == id }
+                    respond(file.content.encodeToByteArray(), HttpStatusCode.OK)
                 }
                 else -> respond("""{"success":false,"error":"not found"}""", HttpStatusCode.NotFound, jsonHeaders)
             }
@@ -139,5 +179,73 @@ class PanCloudJournalRemoteTest {
         h.files[0] = h.files[0].copy(updatedAt = 2000L)
         h.remote.loadJournals(accountBinding, false)
         assertEquals(2, h.downloadCount)
+    }
+
+    @Test
+    fun readerOverrideWriteUpdateAndClearRoundTripThroughPanCloudJournal() = runBlocking {
+        val harness = Harness()
+        val owner = emptyJournalPayload()
+        val entity = SyncEntityId(ImageReaderModeSyncKeys.thread(42, null))
+        val credentials = FormHash("test-form-hash")
+        var coverage = SyncCausalContext()
+        var previousFingerprint: String? = null
+        val operations = mutableListOf<SyncOperation>()
+
+        suspend fun publishAndRead(kind: SyncOperationKind, mode: ReadingMode?): SyncOperation {
+            val sequence = SyncSequence(operations.size + 1L)
+            val operation = SyncOperation(
+                operationId = SyncOperation.idFor(owner.deviceId, owner.deviceEpoch, sequence),
+                deviceId = owner.deviceId,
+                deviceEpoch = owner.deviceEpoch,
+                sequence = sequence,
+                accountBinding = accountBinding,
+                domainId = SyncDomainId("settings"),
+                entityId = entity,
+                kind = kind,
+                fields = mapOf("type" to "string", "value" to mode?.name),
+                causalContext = coverage,
+                createdAtEpochMillis = sequence.value,
+                origin = SyncOperationOrigin.UserAction,
+            )
+            operations += operation
+            coverage = coverage.advance(operation.replicaKey, sequence)
+            val payload = owner.copy(
+                firstSequence = 1L,
+                lastSequence = sequence.value,
+                operations = operations.toList(),
+                observed = coverage,
+                heartbeatAtEpochMillis = sequence.value,
+            )
+            val result = harness.remote.publishOwnJournal(payload, previousFingerprint, credentials)
+            val published = assertIs<AppSyncJournalPublishResult.Verified>(result).journal
+            val priorDownloads = harness.downloadCount
+            val reader = PanCloudJournalRemote(harness.apiClient, harness.accountRepository)
+            val loaded = assertIs<AppSyncJournalLoadResult.Success>(reader.loadJournals(accountBinding, false))
+                .journals.single()
+            assertEquals(priorDownloads + 1, harness.downloadCount)
+            assertEquals(published.remoteId, loaded.remoteId)
+            assertEquals(published.fingerprint, loaded.fingerprint)
+            assertEquals(payload, loaded.payload)
+            previousFingerprint = loaded.fingerprint
+
+            val reduced = OperationReducer().reduce(emptyMap(), loaded.payload.operations)
+            assertEquals(emptyList(), reduced.quarantined)
+            val state = reduced.entities.values.single()
+            assertEquals(entity, state.key.entityId)
+            assertEquals(mode?.name, state.fields["value"]?.value)
+            if (kind == SyncOperationKind.Delete) {
+                assertEquals(operation, state.tombstone)
+            } else {
+                assertNull(state.tombstone)
+            }
+            return loaded.payload.operations.last()
+        }
+
+        publishAndRead(SyncOperationKind.Put, ReadingMode.SCROLL_CONTINUOUS)
+        publishAndRead(SyncOperationKind.Patch, ReadingMode.SINGLE_RTL)
+        val clear = publishAndRead(SyncOperationKind.Delete, null)
+        assertEquals(mapOf("type" to "string", "value" to null), clear.fields)
+        assertEquals(listOf("upload-1", "upload-2"), harness.deletedFiles)
+        assertEquals("upload-3", harness.files.single().id)
     }
 }
