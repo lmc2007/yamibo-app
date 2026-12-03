@@ -59,6 +59,10 @@ internal fun compareCausally(
     right: SyncOperation,
 ): SyncCausalRelation {
     if (left.operationId == right.operationId) return SyncCausalRelation.Same
+    // A replica's sequence also orders unpublished operations with the same observed watermark.
+    if (left.deviceId == right.deviceId && left.deviceEpoch == right.deviceEpoch) {
+        return if (left.sequence.value < right.sequence.value) SyncCausalRelation.Before else SyncCausalRelation.After
+    }
     val rightObservedLeft = right.causalContext.includes(left)
     val leftObservedRight = left.causalContext.includes(right)
     return when {

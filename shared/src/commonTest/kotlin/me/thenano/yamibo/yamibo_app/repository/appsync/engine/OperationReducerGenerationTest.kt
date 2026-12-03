@@ -46,6 +46,34 @@ class OperationReducerGenerationTest {
         assertEquals(patch, result.quarantined.single().operation)
     }
 
+    @Test
+    fun laterReadingTimeCorrectionFromSameReplicaWinsWithoutACloudWatermark() {
+        val original = readingTime("device", 1, "5000", SyncOperationKind.Put)
+        val corrected = readingTime("device", 2, "3000", SyncOperationKind.Patch)
+
+        val result = reducer.reduce(operations = listOf(corrected, original))
+
+        assertEquals("3000", result.entities.values.single().fields["durationMillis"]?.value)
+        assertTrue(result.conflicts.isEmpty())
+    }
+
+    @Test
+    fun concurrentReadingTimeFromDifferentReplicasStillKeepsTheLargerValue() {
+        val original = readingTime("device-a", 1, "5000", SyncOperationKind.Put)
+        val concurrent = readingTime("device-b", 2, "3000", SyncOperationKind.Patch)
+
+        val result = reducer.reduce(operations = listOf(concurrent, original))
+
+        assertEquals("5000", result.entities.values.single().fields["durationMillis"]?.value)
+    }
+
+    private fun readingTime(device: String, number: Long, duration: String, kind: SyncOperationKind): SyncOperation =
+        change(device, number, 1, kind).copy(
+            domainId = SyncDomainId("reading.time"),
+            entityId = SyncEntityId("2026-12-03"),
+            fields = mapOf("durationMillis" to duration),
+        )
+
     private fun observed(op: SyncOperation) = SyncCausalContext().advance(op.replicaKey, op.sequence)
 
     private fun change(
