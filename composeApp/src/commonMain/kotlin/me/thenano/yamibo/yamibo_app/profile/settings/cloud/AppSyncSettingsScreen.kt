@@ -167,8 +167,18 @@ internal fun AppSyncSettingsContent(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = i18n("設定、收藏與閱讀紀錄會以操作紀錄自動合併；不會以空白或舊快照覆蓋雲端。"),
-                    color = colors.textDark.copy(alpha = 0.68f),
+                    text = i18n("同步項目包含介面與閱讀偏好、收藏、筆記、書籤、RSS 訂閱、閱讀紀錄、章節進度、閱讀統計及封面偏好。"),
+                    color = colors.textOnSurface,
+                    fontSize = 13.sp,
+                )
+                Text(
+                    text = i18n("登入憑證、備份路徑、匯入字型和離線檔案保留在各裝置。"),
+                    color = colors.textOnSurface,
+                    fontSize = 13.sp,
+                )
+                Text(
+                    text = i18n("一般同步會自動合併各裝置的變更。"),
+                    color = colors.textOnSurface,
                     fontSize = 13.sp,
                 )
             }
