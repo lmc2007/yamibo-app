@@ -287,6 +287,7 @@ internal data class BackupChapterState(
     val lastPageIndex: Long?,
     val totalPages: Long?,
     val updatedAt: Long,
+    val cleared: Boolean = false,
 )
 
 @Serializable

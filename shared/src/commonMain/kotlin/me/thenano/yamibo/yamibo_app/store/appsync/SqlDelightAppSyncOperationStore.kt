@@ -565,6 +565,7 @@ internal class SqlDelightAppSyncOperationStore(
         appliedAtEpochMillis: Long,
         rotateDeviceEpoch: Boolean,
         checkpoint: AppSyncVerifiedCheckpoint?,
+        afterIdentityInstalled: () -> Unit,
         domainMutation: (OperationReductionResult) -> Unit,
     ) {
         db.transaction {
@@ -634,6 +635,7 @@ internal class SqlDelightAppSyncOperationStore(
                     state = AppSyncInstallationState.Active.toDb(),
                 )
             }
+            afterIdentityInstalled()
         }
     }
 

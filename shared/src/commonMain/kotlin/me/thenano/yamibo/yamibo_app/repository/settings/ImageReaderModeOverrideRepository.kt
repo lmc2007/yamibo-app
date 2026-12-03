@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import me.thenano.yamibo.yamibo_app.Database
 import me.thenano.yamibo.yamibo_app.Logger
 import me.thenano.yamibo.yamibo_app.store.settings.SettingsStore
 
@@ -51,10 +52,6 @@ interface ImageReaderModeOverrideRepository {
 class SettingsImageReaderModeOverrideRepository(
     private val store: SettingsStore,
 ) : ImageReaderModeOverrideRepository {
-    private val json = Json {
-        ignoreUnknownKeys = true
-        encodeDefaults = true
-    }
     private val state = MutableStateFlow(loadState())
 
     override fun observeTagLongStrip(tagId: TagId): Flow<Boolean> =
@@ -120,15 +117,7 @@ class SettingsImageReaderModeOverrideRepository(
         state.value = next
     }
 
-    private fun loadState(): StoredOverrides {
-        val raw = store.getString(storageKey, "")
-        if (raw.isBlank()) return StoredOverrides()
-        return runCatching {
-            json.decodeFromString<StoredOverrides>(raw).normalized()
-        }
-            .onFailure { Logger.d(TAG, "Failed to decode image reader mode overrides; using defaults", it) }
-            .getOrDefault(StoredOverrides())
-    }
+    private fun loadState(): StoredOverrides = decodeStoredImageReaderModes(store.getString(storageKey, "")).normalized()
 
     private fun String.toReadingModeOrNull(): ReadingMode? =
         ReadingMode.entries.firstOrNull { it.name == this }
@@ -146,7 +135,7 @@ class SettingsImageReaderModeOverrideRepository(
 
     private companion object {
         @Suppress("ConstPropertyName")
-        const val storageKey = "imagereadermodeoverrides.v1"
+        const val storageKey = ImageReaderModeSyncKeys.LEGACY
 
         fun tagKey(tagId: TagId): String = tagId.value.toString()
 
@@ -160,8 +149,29 @@ class SettingsImageReaderModeOverrideRepository(
 private const val TAG = "ImageReaderModeOverride"
 
 @Serializable
-private data class StoredOverrides(
+internal data class StoredOverrides(
     val longStripTagKeys: List<String> = emptyList(),
     val longStripRssKeys: List<String> = emptyList(),
     val threadModes: Map<String, String> = emptyMap(),
 )
+
+private val json = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+}
+
+internal fun decodeStoredImageReaderModes(raw: String): StoredOverrides {
+    if (raw.isBlank()) return StoredOverrides()
+    return runCatching { json.decodeFromString<StoredOverrides>(raw) }
+        .onFailure { Logger.d(TAG, "Failed to decode image reader mode overrides; using defaults", it) }
+        .getOrDefault(StoredOverrides())
+}
+
+fun createImageReaderModeOverrideRepository(
+    store: SettingsStore,
+    syncDatabase: Database?,
+): ImageReaderModeOverrideRepository = if (syncDatabase != null) {
+    SyncingImageReaderModeOverrideRepository(syncDatabase, store)
+} else {
+    SettingsImageReaderModeOverrideRepository(store)
+}

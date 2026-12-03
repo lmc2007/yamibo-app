@@ -4,9 +4,16 @@ import me.thenano.yamibo.yamibo_app.repository.storeImagePositionDetail
 import me.thenano.yamibo.yamibo_app.repository.storeTextPositionDetail
 import me.thenano.yamibo.yamibo_app.Database
 import me.thenano.yamibo.yamibo_app.repository.appsync.isAppSyncLocalOnlySetting
+import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncScalarSettingsProjection
 import me.thenano.yamibo.yamibo_app.repository.appsync.appSyncThreadCoverOrNull
 import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.CHAPTER_SETTING_PREFIX
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterSyncKey
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.projectChapterSetting
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.projectRssChapterSettings
 import me.thenano.yamibo.yamibo_app.store.settings.SettingsStore
+import me.thenano.yamibo.yamibo_app.repository.forum.deleteSmartComicSyncPosition
+import me.thenano.yamibo.yamibo_app.repository.forum.projectSmartComicSyncPosition
 
 internal class DatabaseSyncDomainMaterializer(
     private val db: Database,
@@ -41,10 +48,10 @@ internal class DatabaseSyncDomainMaterializer(
     override fun reconcileProjections() {
         db.appSyncOperationQueries.getKnownSyncSettingKeys()
             .executeAsList()
-            .filterNot(::isAppSyncLocalOnlySetting)
+            .filterNot { it.startsWith(CHAPTER_SETTING_PREFIX) || isAppSyncLocalOnlySetting(it) }
             .forEach(settingsStore::remove)
         db.appSyncOperationQueries.getSyncSettingValues().executeAsList()
-            .filterNot { isAppSyncLocalOnlySetting(it.settingKey) }
+            .filterNot { it.settingKey.startsWith(CHAPTER_SETTING_PREFIX) || isAppSyncLocalOnlySetting(it.settingKey) }
             .forEach { setting ->
             when (setting.type) {
                 "int" -> setting.settingValue?.toIntOrNull()?.let {
@@ -61,6 +68,7 @@ internal class DatabaseSyncDomainMaterializer(
                 }
             }
         }
+        AppSyncScalarSettingsProjection.notifyChanged()
         db.favoriteUpdateFidChoiceQueries.getAll().executeAsList().forEach { choice ->
             db.favoriteUpdateFidFilterQueries.setEnabled(
                 choice.enabled,
@@ -92,6 +100,7 @@ internal class DatabaseSyncDomainMaterializer(
         clearRssSearchSubscriptions()
         db.detailNoteQueries.deleteAll()
         db.localBookMarkQueries.deleteAll()
+        db.localChapterStateQueries.deleteAll()
         db.readingHistoryQueries.deleteAll()
         db.imageReadingHistoryQueries.deleteAll()
         db.mangaTagReadingHistoryQueries.deleteAll()
@@ -124,13 +133,21 @@ internal class DatabaseSyncDomainMaterializer(
             db.appSyncOperationQueries.deleteSyncSettingValue(entity.key.entityId.value)
             return
         }
+        val chapterKey = ChapterSyncKey.parse(entity.key.entityId.value)
         db.appSyncOperationQueries.recordKnownSyncSettingKey(entity.key.entityId.value)
         if (entity.tombstone != null) {
+            deleteSmartComicSyncPosition(db, entity.key.entityId.value, entity.tombstone.accountBinding)
             db.appSyncOperationQueries.deleteSyncSettingValue(entity.key.entityId.value)
+            chapterKey?.parentId(db)?.let { projectChapterSetting(db, chapterKey, it, null, entity.tombstone.createdAtEpochMillis) }
             return
         }
         val winner = entity.fields.values.maxByOrNull { it.operation.operationId } ?: return
         val fields = entity.values()
+        if (fields["type"] == "string") {
+            entity.fields["value"]?.operation?.accountBinding?.let { binding ->
+                projectSmartComicSyncPosition(db, entity.key.entityId.value, fields["value"], binding)
+            }
+        }
         db.appSyncOperationQueries.upsertSyncSettingValue(
             settingKey = entity.key.entityId.value,
             type = fields.require("type"),
@@ -138,6 +155,9 @@ internal class DatabaseSyncDomainMaterializer(
             winnerOperationId = winner.operation.operationId.value,
             updatedAtEpochMillis = winner.operation.createdAtEpochMillis,
         )
+        if (fields["type"] == "string") {
+            chapterKey?.parentId(db)?.let { projectChapterSetting(db, chapterKey, it, fields["value"], winner.operation.createdAtEpochMillis) }
+        }
     }
 
     private fun applyFavoriteCategory(entity: ResolvedSyncEntity) {
@@ -253,6 +273,7 @@ internal class DatabaseSyncDomainMaterializer(
             existing?.let {
                 db.rssSearchPageCacheQueries.deleteBySubscription(it.id)
                 db.rssSearchSubscriptionResultQueries.deleteBySubscription(it.id)
+                db.localChapterStateQueries.deleteByParent("RssSearchThread", it.id)
                 queries.deleteById(it.id)
             }
             return
@@ -275,6 +296,7 @@ internal class DatabaseSyncDomainMaterializer(
                 lastSearchId = null,
                 lastTotalCount = 0,
             )
+            projectRssChapterSettings(db, queries.lastInsertedId().executeAsOne(), entity.key.entityId.value)
         } else {
             queries.rename(fields.require("title"), updatedAt, existing.id)
             queries.setEnabled(fields.boolLong("enabled"), updatedAt, existing.id)

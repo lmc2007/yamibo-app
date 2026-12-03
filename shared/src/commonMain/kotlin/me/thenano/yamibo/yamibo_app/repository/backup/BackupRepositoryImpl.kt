@@ -6,7 +6,11 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import me.thenano.yamibo.yamibo_app.Database
 import me.thenano.yamibo.yamibo_app.repository.BackupRepository
+import me.thenano.yamibo.yamibo_app.repository.contentcover.contentCoverPreferenceSyncSnapshot
 import me.thenano.yamibo.yamibo_app.repository.settings.core.*
+import me.thenano.yamibo.yamibo_app.repository.settings.enumerateForumReadingModes
+import me.thenano.yamibo.yamibo_app.repository.settings.imageReaderModeSyncSnapshot
+import me.thenano.yamibo.yamibo_app.repository.forum.smartComicProgressSyncSnapshot
 import me.thenano.yamibo.yamibo_app.store.settings.SettingsStore
 import me.thenano.yamibo.yamibo_app.util.time.currentLocalDateKeyAt
 import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
@@ -103,12 +107,13 @@ class BackupRepositoryImpl(
     override suspend fun setSelectedFolder(uri: String): Result<Unit> =
         storageProvider.setSelectedFolder(uri)
 
-    internal fun createAppSyncSnapshot(): YamiboBackupFile =
-        createSnapshot(currentTimeMillis(), PortableSnapshotScope.AppSync)
+    internal fun createAppSyncSnapshot(smartComicOwner: Long?): YamiboBackupFile =
+        createSnapshot(currentTimeMillis(), PortableSnapshotScope.AppSync, smartComicOwner)
 
     internal fun createSnapshot(
         now: Long,
         scope: PortableSnapshotScope,
+        smartComicOwner: Long? = null,
     ): YamiboBackupFile {
         val categories = categoryQueries.getAll().executeAsList()
         val collections = collectionQueries.getAll().executeAsList()
@@ -116,7 +121,20 @@ class BackupRepositoryImpl(
         val settings = settingsRegistries
             .flatMap { it.exportableSettingItems }
             .filterNot { shouldSkipSetting(it.storageKey) }
-            .mapNotNull(::settingToBackup)
+            .filter { scope == PortableSnapshotScope.LocalBackup || (
+                AppSyncPortabilityPolicy.isSettingPortable(it.storageKey) && settingsStore.hasKey(it.storageKey)
+            ) }
+            .mapNotNull(::settingToBackup) + enumerateForumReadingModes(settingsStore).map { (key, mode) ->
+            BackupSetting(key, BackupSettingType.Enum, mode)
+        } + (imageReaderModeSyncSnapshot(db) + contentCoverPreferenceSyncSnapshot(db, settingsStore))
+            .map { (key, value) -> BackupSetting(key, BackupSettingType.String, value) }
+
+        val comicProgress = if (scope == PortableSnapshotScope.AppSync && smartComicOwner != null) {
+            smartComicProgressSyncSnapshot(db, smartComicOwner)
+                .map { (key, value) -> BackupSetting(key, BackupSettingType.String, value) }
+        } else {
+            emptyList()
+        }
 
         return YamiboBackupFile(
             appVersionCode = appVersionCode,
@@ -179,7 +197,7 @@ class BackupRepositoryImpl(
                     BackupFavoriteItemCollection(it.itemId, it.collectionId, it.createdAt)
                 },
             ),
-            settings = settings,
+            settings = settings + comicProgress,
             notes = noteQueries.getAll().executeAsList().map {
                 BackupDetailNote(it.targetType, it.targetId, it.authorId, it.content, it.createdAt, it.updatedAt)
             },
@@ -319,22 +337,19 @@ class BackupRepositoryImpl(
                         coverUrl = it.coverUrl,
                     )
                 },
-                chapterState = if (scope == PortableSnapshotScope.LocalBackup) {
-                    chapterStateQueries.getAll().executeAsList().map {
+                chapterState = chapterStateQueries.getAllForSnapshot().executeAsList().map {
                     BackupChapterState(
                         targetType = it.targetType,
                         parentId = it.parentId,
                         targetId = it.targetId,
                         title = it.title,
-                        read = it.read != 0L,
+                        read = it.read > 0L,
                         progressPercent = it.progressPercent,
                         lastPageIndex = it.lastPageIndex,
                         totalPages = it.totalPages,
                         updatedAt = it.updatedAt,
+                        cleared = it.read < 0L,
                     )
-                    }
-                } else {
-                    emptyList()
                 },
                 readingTimeStats = readingTimeQueries.getAll().executeAsList().map {
                     BackupReadingTimeStat(it.dateKey, it.durationMillis, it.updatedAt)
@@ -919,7 +934,10 @@ class BackupRepositoryImpl(
             }
 
             backup.readingState.chapterState.forEach chapter@{
-                val existing = chapterStateQueries.getByTarget(it.targetType, it.parentId, it.targetId)
+                val parentId = if (it.targetType == "RssSearchThread") {
+                    rssSubscriptionIdMap[it.parentId] ?: return@chapter
+                } else it.parentId
+                val existing = chapterStateQueries.getByTargetForSnapshot(it.targetType, parentId, it.targetId)
                     .executeAsOneOrNull()
                 if (mode == BackupRepository.RestoreMode.Merge &&
                     existing != null &&
@@ -929,10 +947,14 @@ class BackupRepositoryImpl(
                 }
                 chapterStateQueries.upsert(
                     targetType = it.targetType,
-                    parentId = it.parentId,
+                    parentId = parentId,
                     targetId = it.targetId,
                     title = it.title,
-                    read = if (it.read) 1L else 0L,
+                    read = when {
+                        it.cleared -> -1L
+                        it.read -> 1L
+                        else -> 0L
+                    },
                     progressPercent = it.progressPercent,
                     lastPageIndex = it.lastPageIndex,
                     totalPages = it.totalPages,
@@ -1174,7 +1196,7 @@ class BackupRepositoryImpl(
     }
 
     private fun settingToBackup(setting: SettingItem<*>): BackupSetting? {
-        val value = setting.getValue()
+        val value = setting.loadFromStore()
         return when (setting) {
             is IntSetting -> BackupSetting(setting.storageKey, BackupSettingType.Int, value.toString())
             is FloatSetting -> BackupSetting(setting.storageKey, BackupSettingType.Float, value.toString())

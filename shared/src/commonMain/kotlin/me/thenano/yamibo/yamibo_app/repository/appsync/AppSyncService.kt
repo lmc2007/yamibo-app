@@ -5,6 +5,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.CancellationException
 import me.thenano.yamibo.yamibo_app.Database
+import me.thenano.yamibo.yamibo_app.repository.contentcover.migrateLegacyContentCoverSettings
+import me.thenano.yamibo.yamibo_app.repository.forum.clearSmartComicSyncPositions
+import me.thenano.yamibo.yamibo_app.repository.forum.smartComicAccountBinding
 import me.thenano.yamibo.yamibo_app.Logger
 import me.thenano.yamibo.yamibo_app.repository.AuthRepository
 import me.thenano.yamibo.yamibo_app.repository.BookMarkRepository
@@ -68,6 +71,8 @@ import me.thenano.yamibo.yamibo_app.repository.settings.core.EnumSetting
 import me.thenano.yamibo.yamibo_app.repository.settings.core.FloatSetting
 import me.thenano.yamibo.yamibo_app.repository.settings.core.IntSetting
 import me.thenano.yamibo.yamibo_app.repository.settings.core.SettingsRegistry
+import me.thenano.yamibo.yamibo_app.repository.settings.enumerateForumReadingModes
+import me.thenano.yamibo.yamibo_app.repository.settings.migrateLegacyImageReaderModeSettings
 import me.thenano.yamibo.yamibo_app.repository.settings.core.StringSetting
 import me.thenano.yamibo.yamibo_app.repository.settings.AppSettingsRepository
 import me.thenano.yamibo.yamibo_app.store.appsync.SqlDelightAppSyncOperationStore
@@ -412,11 +417,11 @@ class AppSyncService(
         remote,
         domainState,
         nowMillis = nowMillis,
-        captureLocalSnapshot = {
+        captureLocalSnapshot = { binding ->
             val source = checkNotNull(localSnapshotSource) {
                 "Backup snapshot source is not configured"
             }
-            val snapshot = source.createAppSyncSnapshot().withPortableAppSyncPayloads()
+            val snapshot = source.createAppSyncSnapshot(smartComicSnapshotOwner(binding)).withPortableAppSyncPayloads()
             val migration = migrationPlanner.planWithDiagnostics(snapshot)
             CapturedBootstrapSnapshot(
                 migrationDrafts = migration.drafts,
@@ -441,9 +446,12 @@ class AppSyncService(
                 migrationPlanner.plan(
                     checkNotNull(localSnapshotSource) {
                         "Backup snapshot source is not configured"
-                    }.createAppSyncSnapshot(),
+                    }.createAppSyncSnapshot(smartComicSnapshotOwner(store.installation()?.accountBinding)),
                 )
             }
+        },
+        prepareForcePull = { binding ->
+            smartComicSnapshotOwner(binding)?.let { clearSmartComicSyncPositions(db, it) }
         },
         nowMillis = nowMillis,
     )
@@ -457,7 +465,7 @@ class AppSyncService(
                     entities = domainState.currentState().values.toList(),
                     snapshot = checkNotNull(localSnapshotSource) {
                         "Backup snapshot source is not configured"
-                    }.createAppSyncSnapshot(),
+                    }.createAppSyncSnapshot(smartComicSnapshotOwner(store.installation()?.accountBinding)),
                     pendingOperationCount = store.pendingOperations().size,
                     acknowledgedOperationCount = store.allOutboxOperations().count {
                         it.second == AppSyncOperationLifecycle.Acknowledged
@@ -493,6 +501,17 @@ class AppSyncService(
         val installation = store.initialize(generation)
         backfillLocalFavoriteData(db)
         store.reconcileResolvedStateCoverage()
+        migrateLegacyImageReaderModeSettings(db, settingsStore)
+        migrateLegacyContentCoverSettings(db, settingsStore)
+        db.transaction {
+            val settings = db.appSyncOperationQueries
+            enumerateForumReadingModes(settingsStore).forEach { (key, mode) ->
+                if (settings.getKnownSyncSettingValue(key).executeAsOneOrNull() == null) {
+                    settings.upsertSyncSettingValue(key, "enum", mode, PENDING_SETTINGS_MIGRATION_WINNER, 0)
+                    settings.recordKnownSyncSettingKey(key)
+                }
+            }
+        }
         domainState.reconcileProjections()
         mutableStatus = MutableStateFlow(
             statusFor(
@@ -832,7 +851,7 @@ class AppSyncService(
                 val rollbackSnapshot = db.transactionWithResult {
                     checkNotNull(localSnapshotSource) {
                         "Backup snapshot source is not configured"
-                    }.createAppSyncSnapshot()
+                    }.createAppSyncSnapshot(smartComicSnapshotOwner(binding))
                 }
                 store.saveBootstrapRollbackSnapshot(
                     AppSyncBootstrapRollbackSnapshot(
@@ -1168,7 +1187,7 @@ class AppSyncService(
             )
         return try {
             val captured = db.transactionWithResult {
-                val snapshot = source.createAppSyncSnapshot()
+                val snapshot = source.createAppSyncSnapshot(smartComicSnapshotOwner(binding))
                 Triple(snapshot, migrationPlanner.plan(snapshot), domainState.currentState())
             }
             val snapshot = captured.first
@@ -1294,9 +1313,10 @@ class AppSyncService(
         )
 
     private fun currentAccountBinding(): SyncAccountBinding? =
-        authRepository.currentUser()?.uid?.value?.toString()?.let {
-            SyncAccountBinding(stableAppSyncFingerprint("yamibo-account:$it"))
-        }
+        authRepository.currentUser()?.uid?.value?.toLong()?.let(::smartComicAccountBinding)
+
+    private fun smartComicSnapshotOwner(binding: SyncAccountBinding?): Long? =
+        authRepository.currentUser()?.uid?.value?.toLong()?.takeIf { smartComicAccountBinding(it) == binding }
 
     private fun pausedAuth(trigger: String): AppSyncServiceStatus {
         store.updateState(AppSyncInstallationState.PausedAuth)

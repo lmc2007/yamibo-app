@@ -1,6 +1,7 @@
 package me.thenano.yamibo.yamibo_app.repository
 
 import me.thenano.yamibo.yamibo_app.repository.forum.SmartComicCatalog
+import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncService
 
 import io.github.littlesurvival.YamiboClient
 import io.github.littlesurvival.core.YamiboResult
@@ -29,9 +30,10 @@ class AndroidForumRepository(
     private val yamiboClient: YamiboClient,
     diskCacheFactory: DiskCacheFactory,
     private val forumFavoriteStore: ForumFavoriteStore,
+    appSyncService: AppSyncService? = null,
 ) : ForumRepository {
 
-    override val smartComics = SmartComicCatalog(diskCacheFactory)
+    override val smartComics = SmartComicCatalog(diskCacheFactory, appSyncService?.mutationRecorder)
     private val homeCache = diskCacheFactory.create<HomePage>("home_page", maxSize = 1, expiration = 12.hours)
     private val homeLoader = HomePageLoader(homeCache)
     private val forumCache = diskCacheFactory.create<ForumPage>("forum_page", maxSize = 60, expiration = 2.hours)

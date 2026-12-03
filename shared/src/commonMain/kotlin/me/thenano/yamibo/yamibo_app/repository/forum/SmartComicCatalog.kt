@@ -9,7 +9,9 @@ import io.github.littlesurvival.dto.value.SearchId
 import io.github.littlesurvival.dto.value.ThreadId
 import io.github.littlesurvival.dto.value.UserId
 import io.github.littlesurvival.dto.value.ForumId
+import me.thenano.yamibo.yamibo_app.SmartComicProgress
 import me.thenano.yamibo.yamibo_app.core.cache.DiskCacheFactory
+import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncMutationRecorder
 import me.thenano.yamibo.yamibo_app.repository.AuthRepository
 import me.thenano.yamibo.yamibo_app.repository.ForumRepository
 import me.thenano.yamibo.yamibo_app.i18n.i18n
@@ -23,7 +25,13 @@ import kotlinx.serialization.SerializationException
 import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
 import kotlin.time.Duration.Companion.hours
 
-class SmartComicCatalog(factory: DiskCacheFactory) {
+class SmartComicCatalog internal constructor(
+    factory: DiskCacheFactory,
+    private val mutationRecorder: AppSyncMutationRecorder?,
+) {
+    constructor(factory: DiskCacheFactory) : this(factory, null)
+
+    private val db = factory.database
     @Serializable
     private data class Snapshot(val checkedAt: Long, val threads: List<ThreadSummary>, val verified: Boolean = false)
     private val cache = factory.create<Snapshot>("smart_comic", maxSize = 80)
@@ -35,12 +43,6 @@ class SmartComicCatalog(factory: DiskCacheFactory) {
 
     data class SavedWork(val id: Long, val fid: ForumId, val title: String, val lastTid: ThreadId?,
                          val completeAt: Long?, val members: List<ThreadSummary>)
-
-    private fun replaceResetVisit(id: Long, account: Long, board: Long, chapter: Long, clearedLastVisit: Boolean) {
-        val previous = works.latestVisitedMember(id).executeAsOneOrNull()
-        works.replaceResetVisit(previous?.tid, previous?.observedAt, account, board, chapter,
-            if (clearedLastVisit) 1L else 0L, id)
-    }
 
     suspend fun savedWork(owner: UserId, fid: ForumId, tid: ThreadId): SavedWork? = withContext(Dispatchers.IO) {
         val account = owner.value.toLong()
@@ -100,6 +102,9 @@ class SmartComicCatalog(factory: DiskCacheFactory) {
                     works.saveMember(account, board, chapter.tid.value.toLong(), id, json.encodeToString(chapter), ordinal)
                 }
             }
+            works.latestVisitedMember(id).executeAsOneOrNull()?.let { latest ->
+                works.visit(latest.tid, latest.observedAt, id, account)
+            }
             id
         }
     }
@@ -123,37 +128,54 @@ class SmartComicCatalog(factory: DiskCacheFactory) {
         works.otherChapterOwners(tid.value.toLong(), owner.value.toLong(), fid.value.toLong()).executeAsOne() > 0
     }
 
-    /** Run on the persistence dispatcher; deleting the last image can fire forgetSmartComicVisit. */
+    /** The optional image-history delete participates in the local reset transaction. */
     fun setRead(owner: UserId, fid: ForumId, tid: ThreadId, read: Boolean, at: Long, deleteImage: (() -> Unit)? = null) {
-        val account = owner.value.toLong()
-        val board = fid.value.toLong()
-        val chapter = tid.value.toLong()
-        works.transaction {
-            val old = works.progress(account, board, listOf(chapter)).executeAsOneOrNull()
-            if (old != null && old.observedAt > at) return@transaction
-            val lastWork = if (read) null else works.memberWork(account, board, chapter).executeAsOneOrNull()?.takeIf { id ->
-                works.workById(id, account).executeAsOneOrNull()?.lastTid == chapter
-            }
-            deleteImage?.invoke()
-            works.saveProgress(account, board, chapter, if (read) old?.page ?: 1L else 1L,
-                if (read) old?.imageIndex ?: 0L else 0L, if (read) old?.imageCount ?: 0L else 0L,
-                if (read) 1L else 0L, if (read && old != null && old.imageCount > 0L) old.observedAt else at)
-            if (lastWork != null) replaceResetVisit(lastWork, account, board, chapter, deleteImage != null)
+        updateProgress(owner, fid, tid, at, deleteImage = deleteImage.takeUnless { read }) { old ->
+            SmartComicSyncPosition(
+                owner.value.toLong(),
+                if (read) old?.page ?: 1L else 1L,
+                if (read) old?.imageIndex ?: 0L else 0L,
+                if (read) old?.imageCount ?: 0L else 0L,
+                read,
+                if (read && old != null && old.imageCount > 0L) old.observedAt else at,
+            )
         }
     }
 
     suspend fun recordVisit(owner: UserId, fid: ForumId, tid: ThreadId, at: Long,
                             page: Int, pageCount: Int, image: Int, total: Int) = withContext(Dispatchers.IO) {
-        val account = owner.value.toLong()
-        val board = fid.value.toLong()
-        val chapter = tid.value.toLong()
-        works.transaction {
-            val old = works.progress(account, board, listOf(chapter)).executeAsOneOrNull()
-            if (old != null && old.observedAt > at) return@transaction
+        if (page <= 0 || image !in 0 until total) return@withContext
+        updateProgress(owner, fid, tid, at) { old ->
             val finished = old?.finished == 1L || page == pageCount && image == total - 1
-            works.saveProgress(account, board, chapter, page.toLong(), image.toLong(), total.toLong(), if (finished) 1 else 0, at)
-            works.memberWork(account, board, chapter).executeAsOneOrNull()?.let { id ->
-                works.visit(chapter, at, id, account)
+            SmartComicSyncPosition(owner.value.toLong(), page.toLong(), image.toLong(), total.toLong(), finished, at)
+        }
+    }
+
+    private fun updateProgress(
+        owner: UserId,
+        fid: ForumId,
+        tid: ThreadId,
+        at: Long,
+        deleteImage: (() -> Unit)? = null,
+        nextPosition: (SmartComicProgress?) -> SmartComicSyncPosition,
+    ) {
+        val account = owner.value.toLong()
+        val key = SmartComicSyncKey(fid.value.toLong(), tid.value.toLong())
+        val binding = smartComicAccountBinding(account)
+        val recorder = mutationRecorder
+        works.transaction {
+            val old = works.progress(account, key.board, listOf(key.thread)).executeAsOneOrNull()
+            if (old != null && (old.observedAt > at ||
+                    old.observedAt == at && old.imageCount == 0L && old.finished == 0L)) return@transaction
+            val bound = db.appSyncOperationQueries.getInstallation().executeAsOneOrNull()?.accountBinding
+            // A history delete may record its own operation. Allocate the comic operation afterward
+            // so both take distinct sequence numbers within this transaction.
+            if (bound == null || bound == binding.value) deleteImage?.invoke()
+            val position = nextPosition(old)
+            db.saveSmartComicPosition(key, position)
+            if (recorder != null && bound == binding.value) {
+                val generation = recorder.currentGeneration("settings", key.encode())
+                recorder.recordBatch(listOf(position.draft(key, generation))) { }
             }
         }
     }

@@ -7,6 +7,10 @@ import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKi
 import me.thenano.yamibo.yamibo_app.repository.appsync.appSyncThreadCoverOrNull
 import me.thenano.yamibo.yamibo_app.repository.appsync.isAppSyncLocalOnlySetting
 import me.thenano.yamibo.yamibo_app.repository.backup.YamiboBackupFile
+import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterSyncKey
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterSyncValue
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.draft
 import me.thenano.yamibo.yamibo_app.store.appsync.LocalSyncOperationDraft
 
 internal data class BackupSnapshotMigrationPlan(
@@ -306,6 +310,16 @@ internal class BackupSnapshotMigrationPlanner {
                         ),
                     ),
                 )
+            }
+            snapshot.readingState.chapterState.forEach { chapter ->
+                val type = TargetType.entries.firstOrNull { it.name == chapter.targetType } ?: return@forEach
+                val parent = if (type == TargetType.RssSearchThread) {
+                    rssSubscriptionSyncIds[chapter.parentId] ?: return@forEach
+                } else chapter.parentId.toString()
+                add(ChapterSyncKey(type, parent, chapter.targetId).draft(if (chapter.cleared) null else ChapterSyncValue(
+                    chapter.title, chapter.read, chapter.progressPercent, chapter.lastPageIndex,
+                    chapter.totalPages, chapter.updatedAt,
+                )))
             }
             snapshot.readingState.readingTimeStats.forEach {
                 add(

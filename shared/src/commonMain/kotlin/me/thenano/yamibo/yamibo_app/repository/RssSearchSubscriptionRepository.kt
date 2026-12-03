@@ -4,11 +4,11 @@ import io.github.littlesurvival.core.YamiboResult
 import io.github.littlesurvival.dto.page.SearchPage
 import io.github.littlesurvival.dto.page.TagPage
 import io.github.littlesurvival.dto.value.ForumId
-import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.Flow
 
 interface RssSearchSubscriptionRepository {
-    val subscriptions: StateFlow<List<SubscriptionSummary>>
-    val unreadCount: StateFlow<Int>
+    val subscriptions: Flow<List<SubscriptionSummary>>
+    val unreadCount: Flow<Int>
 
     data class SubscriptionSummary(
         val id: Long,

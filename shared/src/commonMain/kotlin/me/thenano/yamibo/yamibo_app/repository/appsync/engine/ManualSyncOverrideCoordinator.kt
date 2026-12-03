@@ -45,6 +45,7 @@ internal class ManualSyncOverrideCoordinator(
     private val remote: AppSyncJournalRemote,
     private val domainState: SyncDomainStateAdapter,
     private val captureAuthoritativeLocalDrafts: (() -> List<LocalSyncOperationDraft>)? = null,
+    private val prepareForcePull: (SyncAccountBinding) -> Unit = {},
     private val reducer: OperationReducer = OperationReducer(),
     private val nowMillis: () -> Long,
 ) {
@@ -127,6 +128,7 @@ internal class ManualSyncOverrideCoordinator(
                         cloudOperationIds = loaded.operationIds,
                         appliedAtEpochMillis = nowMillis(),
                         domainMutation = {
+                            prepareForcePull(accountBinding)
                             domainState.adoptCheckpointWithinTransaction(it.entities.values)
                         },
                     )

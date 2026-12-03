@@ -1,14 +1,22 @@
 package me.thenano.yamibo.yamibo_app.repository.appsync
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import me.thenano.yamibo.yamibo_app.Database
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKind
 import me.thenano.yamibo.yamibo_app.store.settings.SettingsStore
+import me.thenano.yamibo.yamibo_app.store.settings.SettingsStoreChangeSource
 
 internal class OperationRecordingSettingsStore(
     private val db: Database,
     private val delegate: SettingsStore,
     private val recorder: AppSyncMutationRecorder,
-) : SettingsStore {
+) : SettingsStore, SettingsStoreChangeSource {
+    override fun settingRevisions(key: String): StateFlow<Long>? =
+        if (isAppSyncLocalOnlySetting(key)) null else AppSyncScalarSettingsProjection.revisions
+
     override fun getInt(key: String, defaultValue: Int): Int =
         if (isAppSyncLocalOnlySetting(key)) delegate.getInt(key, defaultValue)
         else canonical(key)?.toIntOrNull() ?: delegate.getInt(key, defaultValue)
@@ -46,23 +54,32 @@ internal class OperationRecordingSettingsStore(
             delegate.remove(key)
             return
         }
-        db.appSyncOperationQueries.recordKnownSyncSettingKey(key)
-        val existing = db.appSyncOperationQueries.getSyncSettingValue(key).executeAsOneOrNull()
-        recorder.record(
-            domain = "settings",
-            entityId = key,
-            kind = SyncOperationKind.Delete,
-            fields = mapOf("type" to (existing?.type ?: "string"), "value" to null),
-        ) {
-            db.appSyncOperationQueries.deleteSyncSettingValue(key)
+        db.transaction {
+            val existing = db.appSyncOperationQueries.getSyncSettingValue(key).executeAsOneOrNull()
+            if (existing == null && !delegate.hasKey(key)) return@transaction
+            db.appSyncOperationQueries.recordKnownSyncSettingKey(key)
+            recorder.record(
+                domain = "settings",
+                entityId = key,
+                kind = SyncOperationKind.Delete,
+                fields = mapOf("type" to (existing?.type ?: "string"), "value" to null),
+                entityGeneration = recorder.currentGeneration("settings", key),
+            ) {
+                db.appSyncOperationQueries.deleteSyncSettingValue(key)
+            }
+            afterCommit {
+                delegate.remove(key)
+                AppSyncScalarSettingsProjection.notifyChanged()
+            }
         }
-        delegate.remove(key)
     }
 
     override fun hasKey(key: String): Boolean =
         if (isAppSyncLocalOnlySetting(key)) delegate.hasKey(key) else
             db.appSyncOperationQueries.getSyncSettingValue(key).executeAsOneOrNull() != null ||
             delegate.hasKey(key)
+
+    override fun keysWithPrefix(prefix: String): Set<String> = delegate.keysWithPrefix(prefix)
 
     private fun canonical(key: String): String? =
         db.appSyncOperationQueries.getSyncSettingValue(key).executeAsOneOrNull()?.settingValue
@@ -77,24 +94,39 @@ internal class OperationRecordingSettingsStore(
             project()
             return
         }
-        db.appSyncOperationQueries.recordKnownSyncSettingKey(key)
-        recorder.record(
-            domain = "settings",
-            entityId = key,
-            kind = if (canonical(key) == null) SyncOperationKind.Put else SyncOperationKind.Patch,
-            fields = mapOf("type" to type, "value" to value),
-        ) { nullableOperation ->
-            db.appSyncOperationQueries.upsertSyncSettingValue(
-                settingKey = key,
-                type = type,
-                value_ = value,
-                winnerOperationId = nullableOperation?.operationId?.value ?: PENDING_SETTINGS_MIGRATION_WINNER,
-                updatedAtEpochMillis = nullableOperation?.createdAtEpochMillis ?: 0L,
-            )
+        db.transaction {
+            db.appSyncOperationQueries.recordKnownSyncSettingKey(key)
+            recorder.record(
+                domain = "settings",
+                entityId = key,
+                kind = if (canonical(key) == null) SyncOperationKind.Put else SyncOperationKind.Patch,
+                fields = mapOf("type" to type, "value" to value),
+                entityGeneration = recorder.currentGeneration("settings", key),
+            ) { operation ->
+                db.appSyncOperationQueries.upsertSyncSettingValue(
+                    settingKey = key,
+                    type = type,
+                    value_ = value,
+                    winnerOperationId = operation?.operationId?.value ?: PENDING_SETTINGS_MIGRATION_WINNER,
+                    updatedAtEpochMillis = operation?.createdAtEpochMillis ?: 0L,
+                )
+            }
+            afterCommit {
+                project()
+                AppSyncScalarSettingsProjection.notifyChanged()
+            }
         }
-        project()
     }
 
+}
+
+/** Shared with background sync, which can project settings through a different database driver. */
+internal object AppSyncScalarSettingsProjection {
+    private val changes = MutableStateFlow(0L)
+    val revisions = changes.asStateFlow()
+
+    /** Call after the canonical transaction and all raw scalar writes/removals complete. */
+    fun notifyChanged() = changes.update { it + 1 }
 }
 
 internal const val PENDING_SETTINGS_MIGRATION_WINNER = "local-pending-bootstrap-migration"

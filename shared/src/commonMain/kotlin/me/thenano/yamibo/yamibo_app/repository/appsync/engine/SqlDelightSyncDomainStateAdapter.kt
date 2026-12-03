@@ -29,15 +29,19 @@ internal class SqlDelightSyncDomainStateAdapter(
 
     override fun currentState(): Map<SyncEntityKey, ResolvedSyncEntity> {
         onFullStateRead()
-        return queries.getResolvedEntities().executeAsList().associate { row ->
-            decodeEntity(row.encodedState)
-        }
+        return queries.getResolvedEntities().executeAsList()
+            .map { decodeEntity(it.encodedState) }
+            .latestGenerations()
+            .associateBy { it.key }
     }
 
     fun entityState(domainId: SyncDomainId, entityId: SyncEntityId): Map<SyncEntityKey, ResolvedSyncEntity> =
         queries.getResolvedEntitiesByDomainAndEntity(domainId.value, entityId.value)
             .executeAsList()
-            .associate { row -> decodeEntity(row.encodedState) }
+            .map { decodeEntity(it.encodedState) }
+            .maxByOrNull { it.key.generation }
+            ?.let { mapOf(it.key to it) }
+            .orEmpty()
 
     fun currentGeneration(domainId: SyncDomainId, entityId: SyncEntityId): Long {
         val latest = entityState(domainId, entityId)
@@ -57,16 +61,7 @@ internal class SqlDelightSyncDomainStateAdapter(
     }
 
     override fun applyWithinTransaction(result: OperationReductionResult) {
-        val ordered = result.entities.values.sortedWith(
-            compareBy(
-                { MATERIALIZATION_ORDER[it.key.domainId.value] ?: Int.MAX_VALUE },
-                { it.key.entityId.value },
-            ),
-        )
-        ordered.forEach { entity ->
-            persist(entity)
-            materializer.apply(entity)
-        }
+        materialize(result.entities.values)
     }
 
     fun recordLocal(operation: SyncOperation) {
@@ -89,7 +84,11 @@ internal class SqlDelightSyncDomainStateAdapter(
     override fun adoptCheckpointWithinTransaction(entities: Collection<ResolvedSyncEntity>) {
         queries.clearResolvedEntities()
         materializer.clearSyncableData()
-        entities.sortedWith(
+        materialize(entities)
+    }
+
+    private fun materialize(entities: Collection<ResolvedSyncEntity>) {
+        entities.latestGenerations().sortedWith(
             compareBy(
                 { MATERIALIZATION_ORDER[it.key.domainId.value] ?: Int.MAX_VALUE },
                 { it.key.entityId.value },
@@ -113,6 +112,11 @@ internal class SqlDelightSyncDomainStateAdapter(
             )
             return
         }
+        queries.deleteSupersededResolvedEntityGenerations(
+            domainId = entity.key.domainId.value,
+            entityId = entity.key.entityId.value,
+            entityGeneration = entity.key.generation,
+        )
         queries.upsertResolvedEntity(
             entityKey = entity.key.stableKey(),
             domainId = entity.key.domainId.value,
@@ -123,10 +127,15 @@ internal class SqlDelightSyncDomainStateAdapter(
         )
     }
 
-    private fun decodeEntity(encodedState: String): Pair<SyncEntityKey, ResolvedSyncEntity> {
-        val entity = json.decodeFromString(ResolvedSyncEntity.serializer(), encodedState)
-        return entity.key to entity
-    }
+    // Older clients could checkpoint superseded generations together with the newer state.
+    private fun Collection<ResolvedSyncEntity>.latestGenerations(): Collection<ResolvedSyncEntity> =
+        groupingBy { it.key.domainId to it.key.entityId }
+            .reduce { _, latest, candidate ->
+                if (latest.key.generation >= candidate.key.generation) latest else candidate
+            }.values
+
+    private fun decodeEntity(encodedState: String): ResolvedSyncEntity =
+        json.decodeFromString(ResolvedSyncEntity.serializer(), encodedState)
 
     private fun SyncEntityKey.stableKey(): String =
         "${domainId.value}|${entityId.value}|$generation"

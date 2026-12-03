@@ -468,6 +468,10 @@ deleteResolvedEntitiesByDomainAndEntity:
 DELETE FROM AppSyncResolvedEntity
 WHERE domainId = ? AND entityId = ?;
 
+deleteSupersededResolvedEntityGenerations:
+DELETE FROM AppSyncResolvedEntity
+WHERE domainId = ? AND entityId = ? AND entityGeneration < ?;
+
 getRecoverySessionByAccount:
 SELECT * FROM AppSyncRecoverySession
 WHERE accountBinding = ?;
@@ -661,3 +665,15 @@ VALUES (?);
 getKnownSyncSettingKeys:
 SELECT settingKey FROM AppSyncKnownSettingKey
 ORDER BY settingKey ASC;
+
+getImageReaderModeSettings:
+SELECT known.settingKey, stored.value AS settingValue
+FROM AppSyncKnownSettingKey known
+LEFT JOIN AppSyncSettingValue stored ON stored.settingKey = known.settingKey
+WHERE known.settingKey GLOB 'imagereadermodeoverride.*';
+
+getKnownSyncSettingValue:
+SELECT known.settingKey, stored.value AS settingValue
+FROM AppSyncKnownSettingKey known
+LEFT JOIN AppSyncSettingValue stored ON stored.settingKey = known.settingKey
+WHERE known.settingKey = :knownKey;

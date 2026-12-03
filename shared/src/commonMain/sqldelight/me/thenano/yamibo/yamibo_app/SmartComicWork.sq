@@ -78,6 +78,18 @@ JOIN SmartComicMember AS m ON m.owner = p.owner AND m.fid = p.fid AND m.tid = p.
 WHERE m.workId = ? AND m.ordinal >= 0 AND p.imageCount > 0
 ORDER BY p.observedAt DESC, p.tid LIMIT 1;
 
-replaceResetVisit:
+replaceCurrentVisit:
 UPDATE SmartComicWork SET lastTid = :replacement, lastReadAt = :visitedAt
-WHERE owner = :owner AND fid = :fid AND (lastTid = :resetTid OR (lastTid IS NULL AND :clearedLastVisit = 1)) AND id = :workId;
+WHERE owner = :owner AND fid = :fid AND lastTid = :currentTid AND id = :workId;
+
+progressForOwner:
+SELECT * FROM SmartComicProgress WHERE owner = ? ORDER BY fid, tid;
+
+progressOwnersForChapter:
+SELECT owner FROM SmartComicProgress WHERE fid = ? AND tid = ?;
+
+deleteProgress:
+DELETE FROM SmartComicProgress WHERE owner = ? AND fid = ? AND tid = ?;
+
+deleteProgressForOwner:
+DELETE FROM SmartComicProgress WHERE owner = ?;

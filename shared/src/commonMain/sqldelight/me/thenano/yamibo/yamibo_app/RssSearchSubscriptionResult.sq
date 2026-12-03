@@ -29,9 +29,11 @@ SET title = ?,
 WHERE subscriptionId = ? AND threadId = ?;
 
 getBySubscription:
-SELECT * FROM RssSearchSubscriptionResult
-WHERE subscriptionId = ?
-ORDER BY readAt IS NOT NULL ASC, firstSeenAt DESC, lastSeenAt DESC, threadId DESC
+SELECT result.* FROM RssSearchSubscriptionResult AS result
+LEFT JOIN LocalChapterState AS chapter ON chapter.targetType = 'RssSearchThread'
+    AND chapter.parentId = result.subscriptionId AND chapter.targetId = result.threadId
+WHERE result.subscriptionId = ?
+ORDER BY (COALESCE(chapter.read, 0) > 0) ASC, result.firstSeenAt DESC, result.lastSeenAt DESC, result.threadId DESC
 LIMIT ? OFFSET ?;
 
 getBySubscriptionPage:
@@ -44,22 +46,16 @@ SELECT COUNT(*) FROM RssSearchSubscriptionResult
 WHERE subscriptionId = ?;
 
 countUnreadBySubscription:
-SELECT COUNT(*) FROM RssSearchSubscriptionResult
-WHERE subscriptionId = ? AND readAt IS NULL;
+SELECT COUNT(*) FROM RssSearchSubscriptionResult AS result
+LEFT JOIN LocalChapterState AS chapter ON chapter.targetType = 'RssSearchThread'
+    AND chapter.parentId = result.subscriptionId AND chapter.targetId = result.threadId
+WHERE result.subscriptionId = ? AND COALESCE(chapter.read, 0) <= 0;
 
 countUnreadAll:
-SELECT COUNT(*) FROM RssSearchSubscriptionResult
-WHERE readAt IS NULL;
-
-markRead:
-UPDATE RssSearchSubscriptionResult
-SET readAt = COALESCE(readAt, ?)
-WHERE subscriptionId = ? AND threadId = ?;
-
-markUnread:
-UPDATE RssSearchSubscriptionResult
-SET readAt = NULL
-WHERE subscriptionId = ? AND threadId = ?;
+SELECT COUNT(*) FROM RssSearchSubscriptionResult AS result
+LEFT JOIN LocalChapterState AS chapter ON chapter.targetType = 'RssSearchThread'
+    AND chapter.parentId = result.subscriptionId AND chapter.targetId = result.threadId
+WHERE COALESCE(chapter.read, 0) <= 0;
 
 deleteBySubscription:
 DELETE FROM RssSearchSubscriptionResult

@@ -12,10 +12,23 @@ import me.thenano.yamibo.yamibo_app.Database
 import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository
 import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
 import me.thenano.yamibo.yamibo_app.LocalChapterState
+import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType
+import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncMutationRecorder
+import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncService
+import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
+import me.thenano.yamibo.yamibo_app.store.appsync.LocalSyncOperationDraft
 
-class ChapterStateRepositoryImpl(
+class ChapterStateRepositoryImpl internal constructor(
     private val db: Database,
+    private val recorder: AppSyncMutationRecorder?,
 ) : ChapterStateRepository {
+    constructor(db: Database) : this(db, null)
+
+    companion object {
+        fun withAppSync(db: Database, appSync: AppSyncService?): ChapterStateRepository =
+            ChapterStateRepositoryImpl(db, appSync?.mutationRecorder)
+    }
+
     private val queries = db.localChapterStateQueries
 
     override suspend fun getEntry(
@@ -57,106 +70,91 @@ class ChapterStateRepositoryImpl(
         lastPageIndex: Int?,
         totalPages: Int?,
     ): Unit = withContext(Dispatchers.IO) {
-        val clampedProgress = progressPercent.coerceIn(0, 100)
-        val nextRead = read || clampedProgress >= 100
-        val existing = queries.getByTarget(targetType.name, parentId, targetId).executeAsOneOrNull()
-        val existingEntry = existing?.toEntry()
-        if (
-            existingEntry != null &&
-            existingEntry.read == nextRead &&
-            existingEntry.progressPercent == clampedProgress &&
-            existingEntry.lastPageIndex == lastPageIndex &&
-            existingEntry.totalPages == totalPages
-        ) {
-            return@withContext
-        }
-        queries.upsert(
-            targetType = targetType.name,
-            parentId = parentId,
-            targetId = targetId,
-            title = title.ifBlank { existing?.title.orEmpty() },
-            read = if (nextRead) 1L else 0L,
-            progressPercent = if (nextRead) 100L else clampedProgress.toLong(),
-            lastPageIndex = lastPageIndex?.toLong(),
-            totalPages = totalPages?.toLong(),
-            updatedAt = currentTimeMillis(),
-        )
+        applyUpdates(listOf(ChapterStateRepository.ProgressUpdate(
+            targetType, parentId, targetId, title, progressPercent, read, lastPageIndex, totalPages,
+        )))
     }
 
     override suspend fun setRead(
-        targetType: ChapterStateRepository.TargetType,
+        targetType: TargetType,
         parentId: Long,
         targetId: Long,
         title: String,
         read: Boolean,
     ): Unit = withContext(Dispatchers.IO) {
-        val existing = queries.getByTarget(targetType.name, parentId, targetId).executeAsOneOrNull()?.toEntry()
-        val nextLastPageIndex = if (read) existing?.lastPageIndex else null
-        val nextTotalPages = if (read) existing?.totalPages else null
-        queries.upsert(
-            targetType = targetType.name,
-            parentId = parentId,
-            targetId = targetId,
-            title = title.ifBlank { existing?.title.orEmpty() },
-            read = if (read) 1L else 0L,
-            progressPercent = if (read) 100L else 0L,
-            lastPageIndex = nextLastPageIndex?.toLong(),
-            totalPages = nextTotalPages?.toLong(),
-            updatedAt = currentTimeMillis(),
-        )
-    }
-
-    override suspend fun applyProgressUpdates(
-        updates: List<ChapterStateRepository.ProgressUpdate>,
-    ): Unit = withContext(Dispatchers.IO) {
-        if (updates.isEmpty()) return@withContext
         db.transaction {
-            updates.forEach { update ->
-                val clampedProgress = update.progressPercent.coerceIn(0, 100)
-                val existing = queries.getByTarget(
-                    update.targetType.name,
-                    update.parentId,
-                    update.targetId,
-                ).executeAsOneOrNull()
-                val existingEntry = existing?.toEntry()
-                val nextRead = existingEntry?.read == true || update.read || clampedProgress >= 100
-                val storedProgress = if (nextRead) 100 else clampedProgress
-                if (
-                    existingEntry?.read == nextRead &&
-                    existingEntry.progressPercent == storedProgress &&
-                    existingEntry.lastPageIndex == update.lastPageIndex &&
-                    existingEntry.totalPages == update.totalPages
-                ) {
-                    return@forEach
-                }
-                queries.upsert(
-                    targetType = update.targetType.name,
-                    parentId = update.parentId,
-                    targetId = update.targetId,
-                    title = update.title.ifBlank { existing?.title.orEmpty() },
-                    read = if (nextRead) 1L else 0L,
-                    progressPercent = storedProgress.toLong(),
-                    lastPageIndex = update.lastPageIndex?.toLong(),
-                    totalPages = update.totalPages?.toLong(),
-                    updatedAt = currentTimeMillis(),
-                )
+            val existing = queries.getByTarget(targetType.name, parentId, targetId).executeAsOneOrNull()
+            val next = ChapterSyncValue(
+                title.ifBlank { existing?.title.orEmpty() }, read, if (read) 100 else 0,
+                existing?.lastPageIndex.takeIf { read }, existing?.totalPages.takeIf { read }, currentTimeMillis(),
+            )
+            record(listOfNotNull(syncKey(targetType, parentId, targetId)?.draft(next))) {
+                write(targetType, parentId, targetId, next)
             }
         }
     }
 
-    override suspend fun clearTarget(
-        targetType: ChapterStateRepository.TargetType,
-        parentId: Long,
-        targetId: Long,
-    ): Unit = withContext(Dispatchers.IO) {
-        queries.deleteByTarget(targetType.name, parentId, targetId)
+    override suspend fun applyProgressUpdates(updates: List<ChapterStateRepository.ProgressUpdate>) =
+        withContext(Dispatchers.IO) { applyUpdates(updates) }
+
+    private fun applyUpdates(updates: List<ChapterStateRepository.ProgressUpdate>) {
+        db.transaction {
+            val drafts = mutableListOf<LocalSyncOperationDraft>()
+            updates.forEach { update ->
+                val old = queries.getByTarget(update.targetType.name, update.parentId, update.targetId)
+                    .executeAsOneOrNull()
+                val progress = update.progressPercent.coerceIn(0, 100)
+                val read = old?.read == 1L || update.read || progress == 100
+                val next = ChapterSyncValue(
+                    update.title.ifBlank { old?.title.orEmpty() }, read, if (read) 100L else progress.toLong(),
+                    update.lastPageIndex?.toLong(), update.totalPages?.toLong(), currentTimeMillis(),
+                )
+                if (old != null && next == ChapterSyncValue(old.title, old.read != 0L,
+                        old.progressPercent, old.lastPageIndex, old.totalPages, next.updatedAt)) return@forEach
+                write(update.targetType, update.parentId, update.targetId, next)
+                syncKey(update.targetType, update.parentId, update.targetId)?.let { drafts += it.draft(next) }
+            }
+            record(drafts) {}
+        }
     }
 
-    override suspend fun clearParent(
-        targetType: ChapterStateRepository.TargetType,
-        parentId: Long,
-    ): Unit = withContext(Dispatchers.IO) {
-        queries.deleteByParent(targetType.name, parentId)
+    override suspend fun clearTarget(targetType: TargetType, parentId: Long, targetId: Long): Unit =
+        withContext(Dispatchers.IO) {
+            db.transaction {
+                record(listOfNotNull(syncKey(targetType, parentId, targetId)?.draft(null))) {
+                    clearChapterProjection(db, targetType, parentId, targetId, currentTimeMillis())
+                }
+            }
+        }
+
+    override suspend fun clearParent(targetType: TargetType, parentId: Long): Unit = withContext(Dispatchers.IO) {
+        db.transaction {
+            val chapters = queries.getByParent(targetType.name, parentId).executeAsList()
+            val drafts = chapters.mapNotNull { syncKey(targetType, parentId, it.targetId)?.draft(null) }
+            record(drafts) {
+                val now = currentTimeMillis()
+                chapters.forEach { clearChapterProjection(db, targetType, parentId, it.targetId, now) }
+            }
+        }
+    }
+
+    private fun syncKey(type: TargetType, parentId: Long, targetId: Long): ChapterSyncKey? {
+        val parent = if (type == TargetType.RssSearchThread) {
+            val subscription = db.rssSearchSubscriptionQueries.getById(parentId).executeAsOneOrNull() ?: return null
+            rssSearchSubscriptionSyncId(subscription.query, subscription.forumId)
+        } else parentId.toString()
+        return ChapterSyncKey(type, parent, targetId)
+    }
+
+    private fun write(type: TargetType, parentId: Long, targetId: Long, state: ChapterSyncValue) {
+        queries.upsert(type.name, parentId, targetId, state.title, if (state.read) 1L else 0L,
+            state.progressPercent, state.lastPageIndex, state.totalPages, state.updatedAt)
+    }
+
+    private fun record(drafts: List<LocalSyncOperationDraft>, mutation: () -> Unit) {
+        val activeRecorder = recorder
+        if (activeRecorder == null) mutation()
+        else activeRecorder.recordBatch(drafts) { mutation() }
     }
 
     private fun LocalChapterState.toEntry(): ChapterStateRepository.Entry {

@@ -8,13 +8,22 @@ import io.github.littlesurvival.dto.page.SearchPage
 import io.github.littlesurvival.dto.page.TagPage
 import io.github.littlesurvival.dto.value.ForumId
 import io.github.littlesurvival.dto.value.SearchId
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import app.cash.sqldelight.coroutines.asFlow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.serialization.json.Json
 import me.thenano.yamibo.yamibo_app.Database
 import me.thenano.yamibo.yamibo_app.Logger
 import me.thenano.yamibo.yamibo_app.repository.AuthRepository
+import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType
+import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncScalarSettingsProjection
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterStateRepositoryImpl
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.projectRssChapterSettings
 import me.thenano.yamibo.yamibo_app.repository.ForumRepository
 import me.thenano.yamibo.yamibo_app.repository.RssSearchSubscriptionRepository
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncMutationRecorder
@@ -52,16 +61,22 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
     private val subscriptionQueries = db.rssSearchSubscriptionQueries
     private val resultQueries = db.rssSearchSubscriptionResultQueries
     private val pageCacheQueries = db.rssSearchPageCacheQueries
-    private val subscriptionsFlow = MutableStateFlow<List<RssSearchSubscriptionRepository.SubscriptionSummary>>(emptyList())
-    private val unreadCountFlow = MutableStateFlow(0)
+    private val chapters = ChapterStateRepositoryImpl(db, mutationRecorder)
+    private val chapterQueries = db.localChapterStateQueries
 
-    override val subscriptions: StateFlow<List<RssSearchSubscriptionRepository.SubscriptionSummary>> =
-        subscriptionsFlow.asStateFlow()
-    override val unreadCount: StateFlow<Int> = unreadCountFlow.asStateFlow()
-
-    init {
-        reloadState()
-    }
+    private val unreadChanges = merge(
+        resultQueries.countUnreadAll().asFlow().map { Unit },
+        AppSyncScalarSettingsProjection.revisions.map { Unit },
+    )
+    override val unreadCount: Flow<Int> = unreadChanges
+        .map { resultQueries.countUnreadAll().executeAsOne().toInt() }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.IO)
+    override val subscriptions: Flow<List<RssSearchSubscriptionRepository.SubscriptionSummary>> = merge(
+        subscriptionQueries.getAll().asFlow().map { Unit }, unreadChanges,
+    ).map { subscriptionQueries.getAll().executeAsList().map { it.toSummary() } }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.IO)
 
     override suspend fun createFromSearch(
         title: String,
@@ -76,6 +91,7 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
         val now = currentTimeMillis()
         val scopedForumId = searchPage.forumId ?: forumId
         val scopedForumName = forumName ?: scopedForumId?.let { YamiboForum.toForumName(it) }
+        var id = 0L
         recordSubscriptionMutation(
             entityId = rssSearchSubscriptionSyncId(keyword, scopedForumId?.value?.toLong()),
             kind = SyncOperationKind.Put,
@@ -104,8 +120,9 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
                 lastSearchId = searchPage.searchId?.value?.toLong(),
                 lastTotalCount = searchPage.totalCount.toLong(),
             )
+            id = subscriptionQueries.lastInsertedId().executeAsOne()
+            projectRssChapterSettings(db, id, rssSearchSubscriptionSyncId(keyword, scopedForumId?.value?.toLong()))
         }
-        val id = subscriptionQueries.lastInsertedId().executeAsOne()
         saveSearchPageCache(
             subscriptionId = id,
             pageIndex = searchPage.pageNav?.currentPage ?: 1,
@@ -114,7 +131,6 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
         )
         val seededPage = normalizeSearchPageForum(searchPage, scopedForumId)
         mergeResults(id, seededPage.threads, now, pageIndex = seededPage.pageNav?.currentPage ?: 1, pageForumId = seededPage.forumId)
-        reloadState()
         return YamiboResult.Success(id)
     }
 
@@ -128,6 +144,7 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
         findBySearch(keyword, forumId)?.let { return YamiboResult.Success(it.id) }
         val now = currentTimeMillis()
         val scopedForumName = forumName ?: forumId?.let { YamiboForum.toForumName(it) }
+        var id = 0L
         recordSubscriptionMutation(
             entityId = rssSearchSubscriptionSyncId(keyword, forumId?.value?.toLong()),
             kind = SyncOperationKind.Put,
@@ -156,9 +173,9 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
                 lastSearchId = null,
                 lastTotalCount = 0,
             )
+            id = subscriptionQueries.lastInsertedId().executeAsOne()
+            projectRssChapterSettings(db, id, rssSearchSubscriptionSyncId(keyword, forumId?.value?.toLong()))
         }
-        val id = subscriptionQueries.lastInsertedId().executeAsOne()
-        reloadState()
         return YamiboResult.Success(id)
     }
 
@@ -188,7 +205,6 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
             updatedAt = startedAt,
             id = subscriptionId,
         )
-        reloadState()
 
         val searchResult = fetchSearch(
             subscription.query,
@@ -216,7 +232,6 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
                     updatedAt = now,
                     id = subscriptionId,
                 )
-                reloadState()
                 YamiboResult.Success(
                     RssSearchSubscriptionRepository.RefreshSummary(
                         subscriptionId = subscriptionId,
@@ -237,7 +252,6 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
                     updatedAt = now,
                     id = subscriptionId,
                 )
-                reloadState()
                 if (result is YamiboResult.WafChallenge) result else YamiboResult.Failure(result.message())
             }
         }
@@ -300,7 +314,6 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
             updatedAt = now,
             id = subscriptionId,
         )
-        reloadState()
         val subscription = subscriptionQueries.getById(subscriptionId).executeAsOne().toSummary()
         return RssSearchSubscriptionRepository.CatalogPage(
             subscription = subscription,
@@ -356,15 +369,11 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
         )
     }
 
-    override suspend fun markRead(subscriptionId: Long, threadId: Long) {
-        resultQueries.markRead(currentTimeMillis(), subscriptionId, threadId)
-        reloadState()
-    }
+    override suspend fun markRead(subscriptionId: Long, threadId: Long) =
+        chapters.setRead(TargetType.RssSearchThread, subscriptionId, threadId, "", true)
 
-    override suspend fun markUnread(subscriptionId: Long, threadId: Long) {
-        resultQueries.markUnread(subscriptionId, threadId)
-        reloadState()
-    }
+    override suspend fun markUnread(subscriptionId: Long, threadId: Long) =
+        chapters.setRead(TargetType.RssSearchThread, subscriptionId, threadId, "", false)
 
     override suspend fun rename(subscriptionId: Long, title: String) {
         val subscription = subscriptionQueries.getById(subscriptionId).executeAsOneOrNull() ?: return
@@ -376,7 +385,6 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
         ) {
             subscriptionQueries.rename(title, now, subscriptionId)
         }
-        reloadState()
     }
 
     override suspend fun setEnabled(subscriptionId: Long, enabled: Boolean) {
@@ -389,7 +397,6 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
         ) {
             subscriptionQueries.setEnabled(if (enabled) 1 else 0, now, subscriptionId)
         }
-        reloadState()
     }
 
     override suspend fun delete(subscriptionId: Long) {
@@ -401,9 +408,9 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
         ) {
             pageCacheQueries.deleteBySubscription(subscriptionId)
             resultQueries.deleteBySubscription(subscriptionId)
+            chapterQueries.deleteByParent(TargetType.RssSearchThread.name, subscriptionId)
             subscriptionQueries.deleteById(subscriptionId)
         }
-        reloadState()
     }
 
     private fun recordSubscriptionMutation(
@@ -538,18 +545,8 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
         if (thread.fid != null || fallbackForumId == null) thread else thread.copy(fid = fallbackForumId)
 
     private fun readThreadIds(subscriptionId: Long): Set<Long> =
-        resultQueries
-            .getBySubscription(subscriptionId, Long.MAX_VALUE, 0)
-            .executeAsList()
-            .filter { it.readAt != null }
-            .map { it.threadId }
-            .toSet()
-
-    private fun reloadState() {
-        val rows = subscriptionQueries.getAll().executeAsList()
-        subscriptionsFlow.value = rows.map { it.toSummary() }
-        unreadCountFlow.value = resultQueries.countUnreadAll().executeAsOne().toInt()
-    }
+        chapterQueries.getByParent(TargetType.RssSearchThread.name, subscriptionId)
+            .executeAsList().filter { it.read != 0L }.map { it.targetId }.toSet()
 
     private fun RssSearchSubscription.toSummary(): RssSearchSubscriptionRepository.SubscriptionSummary {
         val forumIdValue = forumId?.toInt()
