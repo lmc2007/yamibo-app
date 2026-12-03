@@ -100,14 +100,16 @@ internal class OperationRecordingSettingsStore(
     private fun canonical(key: String): String? =
         db.appSyncOperationQueries.getSyncSettingValue(key).executeAsOneOrNull()?.settingValue
 
+    internal fun putDatabaseString(key: String, value: String) = put(key, "string", value, project = null)
+
     private fun put(
         key: String,
         type: String,
         value: String,
-        project: () -> Unit,
+        project: (() -> Unit)?,
     ) {
         if (isAppSyncLocalOnlySetting(key)) {
-            project()
+            project?.invoke()
             return
         }
         db.transaction {
@@ -127,9 +129,11 @@ internal class OperationRecordingSettingsStore(
                     updatedAtEpochMillis = operation?.createdAtEpochMillis ?: 0L,
                 )
             }
-            afterCommit {
-                project()
-                AppSyncScalarSettingsProjection.notifyChanged()
+            if (project != null) {
+                afterCommit {
+                    project()
+                    AppSyncScalarSettingsProjection.notifyChanged()
+                }
             }
         }
     }

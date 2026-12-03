@@ -6,6 +6,10 @@ import io.github.littlesurvival.dto.value.ThreadId
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import me.thenano.yamibo.yamibo_app.repository.BackupRepository
+import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType.ThreadPost
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupChapterState
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupReadingState
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterStateRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupSetting
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupSettingType
@@ -199,6 +203,37 @@ class ReadingSettingSyncIntegrationTest {
         }
     }
 
+    @Test
+    fun confirmedChapterRestoreReplacesPriorClearAndClearsOmittedChaptersOnAnotherDevice() = runBlocking {
+        val remote = MemoryJournalRemote()
+        val binding = SyncAccountBinding("test-account")
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { firstDriver ->
+            JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { secondDriver ->
+                val first = Device(firstDriver, binding, remote, "first")
+                val second = Device(secondDriver, binding, remote, "second")
+                first.chapters.setRead(ThreadPost, 42, 1, "Original", true)
+                first.chapters.setRead(ThreadPost, 42, 2, "Absent from backup", true)
+                first.sync()
+                second.sync()
+                second.chapters.clearTarget(ThreadPost, 42, 1)
+                second.sync()
+                first.sync()
+                assertNull(first.chapters.getEntry(ThreadPost, 42, 1))
+
+                val file = YamiboBackupFile(appVersionCode = 1, createdAt = 1, readingState = BackupReadingState(
+                    chapterState = listOf(BackupChapterState(ThreadPost.name, 42, 1, "Restored", false, 55, 4, 8, 5)),
+                ))
+                first.backup(file).restoreBackup("fixture", BackupRepository.RestoreMode.Overwrite).getOrThrow()
+                assertEquals(55, first.chapters.getEntry(ThreadPost, 42, 1)?.progressPercent)
+                assertNull(first.chapters.getEntry(ThreadPost, 42, 2))
+                first.sync()
+                second.sync()
+                assertEquals(55, second.chapters.getEntry(ThreadPost, 42, 1)?.progressPercent)
+                assertNull(second.chapters.getEntry(ThreadPost, 42, 2))
+            }
+        }
+    }
+
     private class Device(
         driver: JdbcSqliteDriver,
         private val binding: SyncAccountBinding,
@@ -216,15 +251,19 @@ class ReadingSettingSyncIntegrationTest {
         val settings = OperationRecordingSettingsStore(db, rawSettings, recorder)
         val reader = SyncingImageReaderModeOverrideRepository(db, settings)
         val covers = ContentCoverRepositoryImpl(db, settings)
+        val chapters = ChapterStateRepositoryImpl(db, recorder)
         val notes = DetailNoteRepositoryImpl(db, recorder)
         private val engine = OperationSyncEngine(store, remote, state, nowMillis = { 100L }, ownerId = { name })
 
         fun pendingSettingsOperations() = store.pendingOperations().filter { it.domainId.value == "settings" }
 
-        fun backup(key: String, injectFailure: ((String) -> Unit)? = null): BackupRepositoryImpl {
-            val file = YamiboBackupFile(appVersionCode = 1, createdAt = 1L, settings = listOf(
+        fun backup(key: String, injectFailure: ((String) -> Unit)? = null) = backup(
+            YamiboBackupFile(appVersionCode = 1, createdAt = 1L, settings = listOf(
                 BackupSetting(key, BackupSettingType.String, ReadingMode.SINGLE_RTL.name),
-            ))
+            )), injectFailure,
+        )
+
+        fun backup(file: YamiboBackupFile, injectFailure: ((String) -> Unit)? = null): BackupRepositoryImpl {
             val fixture = object : BackupStorageProvider {
                 override suspend fun readBackupFile(sourceUri: String) =
                     Result.success(Json.encodeToString(YamiboBackupFile.serializer(), file).encodeToByteArray())

@@ -55,13 +55,16 @@ internal data class ChapterSyncValue(
     }
 }
 
+internal fun ChapterSyncValue?.encodeChapterSetting(): String =
+    this?.let { Json.encodeToString(ChapterSyncValue.serializer(), it) } ?: "null"
+
 // The existing settings wire contract keeps old clients able to replay these operations.
 // One string register keeps the position, read flag and reset together during conflict resolution.
 internal fun ChapterSyncKey.draft(state: ChapterSyncValue?) = LocalSyncOperationDraft(
     domainId = SyncDomainId("settings"),
     entityId = SyncEntityId(value),
     kind = SyncOperationKind.Put,
-    fields = mapOf("type" to "string", "value" to (state?.let { Json.encodeToString(ChapterSyncValue.serializer(), it) } ?: "null")),
+    fields = mapOf("type" to "string", "value" to state.encodeChapterSetting()),
 )
 
 internal fun projectChapterSetting(db: Database, key: ChapterSyncKey, parentId: Long, value: String?, updatedAt: Long) {

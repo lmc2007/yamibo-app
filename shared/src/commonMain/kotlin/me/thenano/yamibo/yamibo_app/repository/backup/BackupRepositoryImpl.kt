@@ -6,6 +6,12 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import me.thenano.yamibo.yamibo_app.Database
 import me.thenano.yamibo.yamibo_app.repository.BackupRepository
+import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterSyncKey
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterSyncValue
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.encodeChapterSetting
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.clearChapterProjection
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.projectChapterSetting
 import me.thenano.yamibo.yamibo_app.repository.contentcover.contentCoverPreferenceSyncSnapshot
 import me.thenano.yamibo.yamibo_app.repository.settings.core.*
 import me.thenano.yamibo.yamibo_app.repository.settings.enumerateForumReadingModes
@@ -591,6 +597,13 @@ class BackupRepositoryImpl(
 
         try {
             db.transaction {
+                val overwrittenChapters = if (
+                    mode == BackupRepository.RestoreMode.Overwrite && settingsStore is OperationRecordingSettingsStore
+                ) {
+                    activeChapterSyncKeys()
+                } else {
+                    emptySet()
+                }
                 if (mode == BackupRepository.RestoreMode.Overwrite) {
                     clearRestorableDataWithinTransaction()
                     if (settingsStore is OperationRecordingSettingsStore) {
@@ -947,34 +960,7 @@ class BackupRepositoryImpl(
                 )
             }
 
-            backup.readingState.chapterState.forEach chapter@{
-                val parentId = if (it.targetType == "RssSearchThread") {
-                    rssSubscriptionIdMap[it.parentId] ?: return@chapter
-                } else it.parentId
-                val existing = chapterStateQueries.getByTargetForSnapshot(it.targetType, parentId, it.targetId)
-                    .executeAsOneOrNull()
-                if (mode == BackupRepository.RestoreMode.Merge &&
-                    existing != null &&
-                    existing.updatedAt >= it.updatedAt
-                ) {
-                    return@chapter
-                }
-                chapterStateQueries.upsert(
-                    targetType = it.targetType,
-                    parentId = parentId,
-                    targetId = it.targetId,
-                    title = it.title,
-                    read = when {
-                        it.cleared -> -1L
-                        it.read -> 1L
-                        else -> 0L
-                    },
-                    progressPercent = it.progressPercent,
-                    lastPageIndex = it.lastPageIndex,
-                    totalPages = it.totalPages,
-                    updatedAt = it.updatedAt,
-                )
-            }
+            restoreChapterStates(backup, mode, rssSubscriptionIdMap, overwrittenChapters)
 
             val localReadingTimes = readingTimeQueries.getAll().executeAsList().associateBy { it.dateKey }
             backup.readingState.readingTimeStats.forEach stat@{
@@ -1018,6 +1004,73 @@ class BackupRepositoryImpl(
             updateRecords = backup.favoriteUpdates.events.size,
             skippedRecords = plan.skippedCategoryFilters,
         )
+    }
+
+    private fun rssChapterParentsByLocalId(): Map<Long, String> =
+        rssSubscriptionQueries.getAll().executeAsList().associate {
+            it.id to rssSearchSubscriptionSyncId(it.query, it.forumId)
+        }
+
+    private fun activeChapterSyncKeys(): Set<ChapterSyncKey> {
+        val rssParents = rssChapterParentsByLocalId()
+        return chapterStateQueries.getAll().executeAsList().mapNotNull { row ->
+            chapterSyncKey(row.targetType, row.parentId, row.targetId, rssParents)
+        }.toSet()
+    }
+
+    private fun chapterSyncKey(
+        typeName: String,
+        parentId: Long,
+        targetId: Long,
+        rssParents: Map<Long, String>,
+    ): ChapterSyncKey? {
+        val type = TargetType.entries.firstOrNull { it.name == typeName } ?: return null
+        val stableParent = if (type == TargetType.RssSearchThread) {
+            rssParents[parentId] ?: return null
+        } else {
+            parentId.toString()
+        }
+        return ChapterSyncKey(type, stableParent, targetId)
+    }
+
+    private fun restoreChapterStates(
+        backup: YamiboBackupFile,
+        mode: BackupRepository.RestoreMode,
+        rssSubscriptionIdMap: Map<Long, Long>,
+        overwrittenChapters: Set<ChapterSyncKey>,
+    ) {
+        val recordingStore = settingsStore as? OperationRecordingSettingsStore
+        val rssParents = rssChapterParentsByLocalId()
+        val restoredKeys = hashSetOf<ChapterSyncKey>()
+        backup.readingState.chapterState.forEach chapter@{ chapter ->
+            val parentId = if (chapter.targetType == TargetType.RssSearchThread.name) {
+                rssSubscriptionIdMap[chapter.parentId] ?: return@chapter
+            } else chapter.parentId
+            val key = chapterSyncKey(chapter.targetType, parentId, chapter.targetId, rssParents) ?: return@chapter
+            val existing = chapterStateQueries.getByTargetForSnapshot(chapter.targetType, parentId, chapter.targetId)
+                .executeAsOneOrNull()
+            if (mode == BackupRepository.RestoreMode.Merge && existing != null && existing.updatedAt >= chapter.updatedAt) {
+                return@chapter
+            }
+            val value = if (chapter.cleared) null else ChapterSyncValue(
+                chapter.title, chapter.read, chapter.progressPercent, chapter.lastPageIndex,
+                chapter.totalPages, chapter.updatedAt,
+            )
+            val encoded = value.encodeChapterSetting()
+            recordingStore?.putDatabaseString(key.value, encoded)
+            projectChapterSetting(db, key, parentId, encoded, chapter.updatedAt)
+            restoredKeys += key
+        }
+        if (recordingStore == null) return
+        val localIdByRssParent = rssParents.entries.associate { (id, parent) -> parent to id }
+        val clearedAt = currentTimeMillis()
+        (overwrittenChapters - restoredKeys).forEach { key ->
+            recordingStore.putDatabaseString(key.value, null.encodeChapterSetting())
+            val parentId = if (key.type == TargetType.RssSearchThread) {
+                localIdByRssParent[key.parent]
+            } else key.parent.toLongOrNull()
+            if (parentId != null) clearChapterProjection(db, key.type, parentId, key.target, clearedAt)
+        }
     }
 
     private fun clearRestorableDataWithinTransaction() {
