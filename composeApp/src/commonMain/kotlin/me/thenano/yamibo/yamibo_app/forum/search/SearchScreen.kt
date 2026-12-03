@@ -1,5 +1,6 @@
 package me.thenano.yamibo.yamibo_app.forum.search
 
+import me.thenano.yamibo.yamibo_app.forum.rememberForumThreadOpener
 import YamiboIcons
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
@@ -46,9 +47,8 @@ import me.thenano.yamibo.yamibo_app.forum.components.ThreadCard
 import me.thenano.yamibo.yamibo_app.i18n.i18n
 import me.thenano.yamibo.yamibo_app.navigation.IInAppLinkResolvingScreen
 import me.thenano.yamibo.yamibo_app.navigation.LocalNavigator
-import me.thenano.yamibo.yamibo_app.thread.detail.novel.INovelThreadDetailScreen
+import me.thenano.yamibo.yamibo_app.navigation.ScreenId
 import me.thenano.yamibo.yamibo_app.thread.detail.rss.IRssSearchSubscriptionDetailScreen
-import me.thenano.yamibo.yamibo_app.thread.reader.IThreadReaderScreen
 import me.thenano.yamibo.yamibo_app.userspace.IUserSpaceScreen
 import me.thenano.yamibo.yamibo_app.repository.FavoriteStoreRepository as FavoriteStoreRepositoryType
 import me.thenano.yamibo.yamibo_app.util.state
@@ -77,7 +77,7 @@ private data class SavedRssFavorite(
 )
 
 @Composable
-fun SearchScreen(fid: ForumId?) {
+fun SearchScreen(fid: ForumId?, screenId: ScreenId) {
     val errorMessages = LocalForumErrorMessageResolver.current
     val colors = YamiboTheme.colors
     val forumRepository = LocalForumRepository.current
@@ -85,6 +85,7 @@ fun SearchScreen(fid: ForumId?) {
     val rssRepository = LocalRssSearchSubscriptionRepository.current
     val favoriteRepository = LocalFavoriteRepository.current
     val navigator = LocalNavigator.current
+    val threadOpener = rememberForumThreadOpener()
     val scope = rememberCoroutineScope()
     val feedbackController = LocalAppFeedbackController.current
     val appSettingsRepository = LocalAppSettingsRepository.current
@@ -110,13 +111,11 @@ fun SearchScreen(fid: ForumId?) {
     val favoriteAddDownloadPromptEnabled = appSettingsRepository.favoriteAddDownloadPromptEnabled.state()
 
     fun navigateThread(thread: ThreadSummary) {
-        val isNovelThread = fid?.let { YamiboForum.isNovelForum(it) }
-            ?: YamiboForum.isNovelForum(thread.tag ?: "")
-        if (isNovelThread) {
-            navigator.navigate(INovelThreadDetailScreen(thread.tid, thread.title, thread.author?.uid))
-        } else {
-            navigator.navigate(IThreadReaderScreen(tid = thread.tid, title = thread.title))
+        val board = thread.fid ?: thread.tag?.let(YamiboForum::toForumId) ?: fid
+        val neighbors = (state as? SearchState.Success)?.page?.threads.orEmpty().filter {
+            (it.fid ?: it.tag?.let(YamiboForum::toForumId) ?: fid) == board
         }
+        threadOpener.open(thread.tid, thread.title, board, summary = thread, neighbors = neighbors)
     }
 
     fun restorePreviousSearchPage(): Boolean {
@@ -257,8 +256,10 @@ fun SearchScreen(fid: ForumId?) {
         pendingRssFavorite = PendingRssFavorite(keyword, searchPage)
     }
 
-    DisposableEffect(navigator) {
-        val handler = { restorePreviousSearchPage() }
+    DisposableEffect(navigator, screenId) {
+        val handler = {
+            if (navigator.currentScreen.id == screenId) restorePreviousSearchPage() else false
+        }
         navigator.backHandlers.add(handler)
         onDispose { navigator.backHandlers.remove(handler) }
     }

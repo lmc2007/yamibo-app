@@ -1,7 +1,6 @@
 package me.thenano.yamibo.yamibo_app
 
-import me.thenano.yamibo.yamibo_app.repository.servernotice.ForumErrorMessageResolver
-import me.thenano.yamibo.yamibo_app.network.AndroidServerNoticeProvider
+import me.thenano.yamibo.yamibo_app.store.auth.UserStore
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
@@ -19,13 +18,17 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withResumed
 import io.github.littlesurvival.core.YamiboResult
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.*
+import me.thenano.yamibo.yamibo_app.appsync.AndroidAppSyncBackgroundScheduler
+import me.thenano.yamibo.yamibo_app.appsync.AndroidAppSyncLifecycleBridge
+import me.thenano.yamibo.yamibo_app.appsync.AppSyncLifecycleController
+import me.thenano.yamibo.yamibo_app.confirmation.AppConfirmationController
 import me.thenano.yamibo.yamibo_app.core.cache.DiskCacheFactory
+import me.thenano.yamibo.yamibo_app.crash.AndroidCrashReport
+import me.thenano.yamibo.yamibo_app.crash.CrashReportActivity
 import me.thenano.yamibo.yamibo_app.db.DatabaseFactory
 import me.thenano.yamibo.yamibo_app.download.AndroidDownloadBackgroundController
 import me.thenano.yamibo.yamibo_app.download.AndroidDownloadRuntime
@@ -34,15 +37,15 @@ import me.thenano.yamibo.yamibo_app.favorite.sync.AndroidBackgroundTaskRepositor
 import me.thenano.yamibo.yamibo_app.favorite.sync.FavoriteSyncRunner
 import me.thenano.yamibo.yamibo_app.favorite.updates.AndroidFavoriteUpdateScheduler
 import me.thenano.yamibo.yamibo_app.favorite.updates.FavoriteUpdateRunner
-import me.thenano.yamibo.yamibo_app.i18n.i18n
-import me.thenano.yamibo.yamibo_app.confirmation.AppConfirmationController
 import me.thenano.yamibo.yamibo_app.feedback.AppFeedbackController
+import me.thenano.yamibo.yamibo_app.i18n.i18n
 import me.thenano.yamibo.yamibo_app.navigation.LocalNavigator
 import me.thenano.yamibo.yamibo_app.navigation.rememberRestorableNavigator
+import me.thenano.yamibo.yamibo_app.network.AndroidServerNoticeProvider
 import me.thenano.yamibo.yamibo_app.network.AndroidYamiboClientProvider
-import me.thenano.yamibo.yamibo_app.notification.dismissActiveSignReminder
 import me.thenano.yamibo.yamibo_app.notification.AndroidMessageNotificationScheduler
 import me.thenano.yamibo.yamibo_app.notification.dismissActiveMessageNotification
+import me.thenano.yamibo.yamibo_app.notification.dismissActiveSignReminder
 import me.thenano.yamibo.yamibo_app.notification.requestOpenMessageCenterFromNotification
 import me.thenano.yamibo.yamibo_app.profile.settings.access.AndroidBackgroundAccessRepository
 import me.thenano.yamibo.yamibo_app.profile.settings.backup.AndroidBackupScheduler
@@ -56,22 +59,18 @@ import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudAccountRepositor
 import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudApiClient
 import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudBackupStorageProvider
 import me.thenano.yamibo.yamibo_app.factory.HttpClientFactory
-import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncService
-import me.thenano.yamibo.yamibo_app.appsync.AndroidAppSyncBackgroundScheduler
-import me.thenano.yamibo.yamibo_app.appsync.AndroidAppSyncLifecycleBridge
-import me.thenano.yamibo.yamibo_app.appsync.AppSyncLifecycleController
+import me.thenano.yamibo.yamibo_app.repository.appsync.*
 import me.thenano.yamibo.yamibo_app.repository.chineseconversion.createChineseConversionRepository
 import me.thenano.yamibo.yamibo_app.repository.contentcover.ContentCoverRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.download.AndroidDownloadStorageProvider
-import me.thenano.yamibo.yamibo_app.repository.download.DownloadImageFetcher
+import me.thenano.yamibo.yamibo_app.util.readerDownloadImageFetcher
 import me.thenano.yamibo.yamibo_app.repository.download.DownloadRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteShareRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteSyncRepositoryImpl
-import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteUpdateRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.font.AndroidFontPlatform
 import me.thenano.yamibo.yamibo_app.repository.font.DefaultFontRepository
 import me.thenano.yamibo.yamibo_app.repository.inapplinknavigation.DefaultInAppLinkNavigationRepository
-import me.thenano.yamibo.yamibo_app.repository.rss.RssSearchSubscriptionRepositoryImpl
+import me.thenano.yamibo.yamibo_app.repository.servernotice.ForumErrorMessageResolver
 import me.thenano.yamibo.yamibo_app.repository.settings.AppSettingsRepository
 import me.thenano.yamibo.yamibo_app.repository.forumnovel.AndroidForumNovelShelfRepository
 import me.thenano.yamibo.yamibo_app.repository.settings.MangaReaderSettingsRepository
@@ -84,9 +83,9 @@ import me.thenano.yamibo.yamibo_app.store.AndroidForumFavoriteStore
 import me.thenano.yamibo.yamibo_app.store.AndroidUserStore
 import me.thenano.yamibo.yamibo_app.store.settings.AndroidSettingsStore
 import me.thenano.yamibo.yamibo_app.store.settings.EncryptedSettingsStore
+import me.thenano.yamibo.yamibo_app.task.AppTaskManager
 import me.thenano.yamibo.yamibo_app.update.AndroidAppUpdatePlatform
 import me.thenano.yamibo.yamibo_app.util.state
-import me.thenano.yamibo.yamibo_app.task.AppTaskManager
 import kotlin.time.Duration.Companion.milliseconds
 
 class MainActivity : ComponentActivity() {
@@ -127,6 +126,14 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        lifecycleScope.launch {
+            val pending = withContext(Dispatchers.IO) { AndroidCrashReport.hasPending(applicationContext) }
+            if (pending && !isFinishing) {
+                lifecycle.withResumed {
+                    startActivity(android.content.Intent(this@MainActivity, CrashReportActivity::class.java))
+                }
+            }
+        }
         setContent {
             val context = LocalContext.current
             val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -188,7 +195,7 @@ class MainActivity : ComponentActivity() {
             val dbFactory = remember { DatabaseFactory(context) }
             val appDatabase = remember { Database(dbFactory.createDriver()) }
             val appSyncService = remember {
-                AppSyncService(
+                AppSyncService.createIfAvailable(
                     db = appDatabase,
                     settingsStore = rawSettingsStore,
                     authRepository = authRepository,
@@ -207,7 +214,7 @@ class MainActivity : ComponentActivity() {
                 novelReaderSettingsRepository,
                 mangaReaderSettingsRepository,
             ) {
-                appSyncService.registerSyncableSettings(
+                appSyncService?.registerSyncableSettings(
                     listOf(appSettingsRepository, novelReaderSettingsRepository, mangaReaderSettingsRepository),
                 )
                 onDispose { }
@@ -224,7 +231,8 @@ class MainActivity : ComponentActivity() {
             val diskCacheFactory = remember {
                 DiskCacheFactory(
                     dbFactory,
-                    cacheDirPath = context.cacheDir.absolutePath
+                    cacheDirPath = context.cacheDir.absolutePath,
+                    database = appDatabase,
                 )
             }
             
@@ -241,10 +249,9 @@ class MainActivity : ComponentActivity() {
             val bookMarkRepository = remember { appSyncService.bookMarkRepository(appDatabase) }
             val chapterStateRepository = remember { AndroidLocalChapterStateRepository(dbFactory) }
             val remoteFavoriteRepository = remember { AndroidFavoriteRepository(cookieStore, yamiboClient) }
-            val favoriteSyncDatabase = appDatabase
             val favoriteSyncRepository = remember {
                 FavoriteSyncRepositoryImpl(
-                    db = favoriteSyncDatabase,
+                    db = appDatabase,
                     authRepository = authRepository,
                     favoriteRepository = remoteFavoriteRepository,
                     localFavoriteRepository = favoriteRepository,
@@ -253,7 +260,7 @@ class MainActivity : ComponentActivity() {
             }
             val rssSearchSubscriptionRepository = remember {
                 appSyncService.rssSearchSubscriptionRepository(
-                    db = favoriteSyncDatabase,
+                    db = appDatabase,
                     authRepository = authRepository,
                     forumRepository = forumRepository,
                 )
@@ -266,7 +273,7 @@ class MainActivity : ComponentActivity() {
             }
             val favoriteUpdateRepository = remember {
                 appSyncService.favoriteUpdateRepository(
-                    db = favoriteSyncDatabase,
+                    db = appDatabase,
                     localFavoriteRepository = favoriteRepository,
                     threadRepository = threadRepository,
                     tagRepository = tagRepository,
@@ -304,7 +311,7 @@ class MainActivity : ComponentActivity() {
             val backupStorageProvider = remember { AndroidBackupStorageProvider(context, appSettingsRepository) }
             val backupRepository = remember {
                 BackupRepositoryImpl(
-                    db = favoriteSyncDatabase,
+                    db = appDatabase,
                     settingsStore = settingsStore,
                     settingsRegistries = listOf(appSettingsRepository, novelReaderSettingsRepository, mangaReaderSettingsRepository),
                     storageProvider = backupStorageProvider,
@@ -312,7 +319,7 @@ class MainActivity : ComponentActivity() {
                 )
             }
             DisposableEffect(appSyncService, backupRepository) {
-                appSyncService.registerLocalSnapshotSource(backupRepository)
+                appSyncService?.registerLocalSnapshotSource(backupRepository)
                 onDispose { }
             }
             val panCloudApiClient = remember { PanCloudApiClient(HttpClientFactory.create()) }
@@ -324,7 +331,7 @@ class MainActivity : ComponentActivity() {
             }
             val panCloudBackupRepository = remember {
                 BackupRepositoryImpl(
-                    db = favoriteSyncDatabase,
+                    db = appDatabase,
                     settingsStore = settingsStore,
                     settingsRegistries = listOf(appSettingsRepository, novelReaderSettingsRepository, mangaReaderSettingsRepository),
                     storageProvider = PanCloudBackupStorageProvider(panCloudApiClient, panCloudAccountRepository),
@@ -332,7 +339,7 @@ class MainActivity : ComponentActivity() {
                 )
             }
             LaunchedEffect(appSyncService, panCloudApiClient, panCloudAccountRepository) {
-                appSyncService.attachPanCloud(panCloudApiClient, panCloudAccountRepository)
+                appSyncService?.attachPanCloud(panCloudApiClient, panCloudAccountRepository)
                 // 启动时网络可能尚未就绪，带退避重试恢复会话。
                 repeat(3) { attempt ->
                     val restored = panCloudAccountRepository.restoreSession()
@@ -358,11 +365,15 @@ class MainActivity : ComponentActivity() {
             }
             val downloadRepository = remember {
                 DownloadRepositoryImpl(
+                    accountId = { authRepository.currentUser()?.uid?.value ?: 0 },
+                    accessRevision = { UserStore.accountRevision + appSettingsRepository.backupFolderRevision },
                     threadRepository = threadRepository,
                     tagRepository = tagRepository,
                     rssRepository = rssSearchSubscriptionRepository,
                     storageProvider = AndroidDownloadStorageProvider(context, appSettingsRepository),
-                    imageFetcher = DownloadImageFetcher { cookieStore.load().orEmpty() },
+                    database = diskCacheFactory.database,
+                    cacheDirectory = diskCacheFactory.rootCacheDir / "downloads",
+                    imageFetcher = readerDownloadImageFetcher(context.applicationContext) { cookieStore.load().orEmpty() },
                     backgroundController = AndroidDownloadBackgroundController(context),
                 ).also { AndroidDownloadRuntime.repository = it }
             }
@@ -383,7 +394,9 @@ class MainActivity : ComponentActivity() {
             val backgroundAccessRepository = remember { AndroidBackgroundAccessRepository(context) }
             val novelCacheRepository = remember { AndroidNovelThreadCacheRepository(diskCacheFactory) }
             val inAppLinkNavigationRepository = remember {
-                DefaultInAppLinkNavigationRepository(threadRepository, novelCacheRepository)
+                DefaultInAppLinkNavigationRepository(threadRepository, novelCacheRepository) { fid ->
+                    appSettingsRepository.forumReadingMode(fid).getValue()
+                }
             }
             val readHistoryRepository = remember {
                 appSyncService.readHistoryRepository(AndroidReadHistoryRepository(appDatabase))

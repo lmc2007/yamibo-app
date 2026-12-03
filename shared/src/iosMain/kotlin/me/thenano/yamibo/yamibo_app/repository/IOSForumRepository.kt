@@ -1,5 +1,7 @@
 package me.thenano.yamibo.yamibo_app.repository
 
+import me.thenano.yamibo.yamibo_app.repository.forum.SmartComicCatalog
+
 import me.thenano.yamibo.yamibo_app.util.auth.setNativeCookies
 
 import io.github.littlesurvival.YamiboClient
@@ -17,6 +19,8 @@ import io.github.littlesurvival.dto.value.SearchId
 import me.thenano.yamibo.yamibo_app.store.auth.CookieStore
 import me.thenano.yamibo.yamibo_app.repository.forum.ForumFavoriteSynchronizer
 import me.thenano.yamibo.yamibo_app.repository.forum.HomePageLoader
+import me.thenano.yamibo.yamibo_app.repository.forum.getValidForumPage
+import me.thenano.yamibo.yamibo_app.repository.forum.storeForumResult
 import me.thenano.yamibo.yamibo_app.store.forum.ForumFavoriteStore
 import kotlin.time.Duration.Companion.hours
 
@@ -29,6 +33,7 @@ class IOSForumRepository(
     private val forumFavoriteStore: ForumFavoriteStore,
 ) : ForumRepository {
 
+    override val smartComics = SmartComicCatalog(diskCacheFactory)
     private val homeCache = diskCacheFactory.create<HomePage>("home_page", maxSize = 1, expiration = 12.hours)
     private val homeLoader = HomePageLoader(homeCache)
     private val forumCache = diskCacheFactory.create<ForumPage>("forum_page", maxSize = 60, expiration = 2.hours)
@@ -55,10 +60,7 @@ class IOSForumRepository(
         yamiboClient.setNativeCookies(cookieStore.load() ?: "")
         val result = yamiboClient.fetchForumById(fid, filterType, orderType, page)
 
-        if (result is YamiboResult.Success) {
-            forumCache.set(forumCacheKey(fid, page, filterType, orderType), result.value)
-        }
-        return result
+        return forumCache.storeForumResult(forumCacheKey(fid, page, filterType, orderType), fid, result)
     }
 
     override suspend fun fetchSearch(
@@ -103,21 +105,7 @@ class IOSForumRepository(
         filterType: FilterType?,
         orderType: OrderType?,
     ): ForumPage? =
-        forumCache.get(forumCacheKey(fid, page, filterType, orderType))
-
-    override fun setCachedForumPage(
-        fid: ForumId,
-        page: Int,
-        forumPage: ForumPage,
-        filterType: FilterType?,
-        orderType: OrderType?,
-    ) {
-        forumCache.set(forumCacheKey(fid, page, filterType, orderType), forumPage)
-    }
-
-    override fun clearCachedForum(fid: ForumId) {
-        forumCache.removeByPrefix(ForumRepository.ForumCacheKey.keyPrefix(fid.value))
-    }
+        forumCache.getValidForumPage(forumCacheKey(fid, page, filterType, orderType), fid)
 
     private fun forumCacheKey(
         fid: ForumId,

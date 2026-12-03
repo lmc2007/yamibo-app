@@ -17,13 +17,24 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.*
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.ScrollableState
+import androidx.compose.foundation.gestures.scrollable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.drag
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import kotlinx.coroutines.channels.Channel
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import me.thenano.yamibo.yamibo_app.components.theme.YamiboTheme
@@ -38,16 +49,23 @@ data class ReaderPageProgress(
 
 @Composable
 fun ReaderPageProgressSlideBar(
-    progress: ReaderPageProgress?,
+    fraction: () -> Float,
+    readerScrollState: ScrollableState,
     modifier: Modifier = Modifier,
     onSeek: suspend (Float) -> Unit,
     thumbColor: androidx.compose.ui.graphics.Color? = null,
 ) {
     val colors = YamiboTheme.colors
-    val value = progress?.fraction?.coerceIn(0f, 1f) ?: return
     val requests = remember { Channel<Float>(Channel.CONFLATED) }
     val latestSeek by rememberUpdatedState(onSeek)
     var dragFraction by remember { mutableStateOf<Float?>(null) }
+    val latestFraction by rememberUpdatedState(fraction)
+    val glowAlpha by animateFloatAsState(
+        targetValue = if (dragFraction != null) 1f else 0f,
+        animationSpec = tween(180),
+        label = "readerSideSliderGlow",
+    )
+    val activeColor = colors.orangeAccent
     val thumbHeightPx = with(LocalDensity.current) { 24.dp.toPx() }
     val trackInsets = WindowInsets.safeDrawing.union(
         WindowInsets(top = NativeNavigationBridge.readerTrackTopInset.dp),
@@ -64,23 +82,45 @@ fun ReaderPageProgressSlideBar(
             .windowInsetsPadding(trackInsets)
             .width(32.dp)
             .fillMaxHeight()
+            // The track overlays the list, so ordinary swipes scroll the same reader state.
+            .scrollable(readerScrollState, Orientation.Vertical, reverseDirection = true)
             .pointerInput(thumbHeightPx) {
-                detectTapGestures { point ->
-                    requests.trySend(readerTrackFraction(point.y, size.height.toFloat(), thumbHeightPx))
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    // Moving before the timeout cancels arming, even during a slow edge swipe.
+                    val cancelled = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                        do {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id }
+                            val keepWaiting = event.changes.size == 1 && change != null &&
+                                change.pressed && !change.isConsumed &&
+                                (change.position - down.position).getDistance() <= viewConfiguration.touchSlop
+                        } while (keepWaiting)
+                        true
+                    }
+                    if (cancelled == true) return@awaitEachGesture
+                    try {
+                        // Arm without seeking; only movement after the long press changes progress.
+                        dragFraction = latestFraction().coerceIn(0f, 1f)
+                        if (drag(down.id) { change ->
+                            change.consume()
+                            dragFraction = readerTrackFraction(change.position.y, size.height.toFloat(), thumbHeightPx)
+                            requests.trySend(dragFraction!!)
+                        }) {
+                            currentEvent.changes.forEach { it.consume() }
+                        }
+                    } finally {
+                        dragFraction = null
+                    }
                 }
             }
-            .pointerInput(thumbHeightPx) {
-                detectDragGestures(
-                    onDragStart = { point ->
-                        dragFraction = readerTrackFraction(point.y, size.height.toFloat(), thumbHeightPx)
-                        requests.trySend(dragFraction!!)
-                    },
-                    onDragEnd = { dragFraction = null },
-                    onDragCancel = { dragFraction = null },
-                ) { change, _ ->
-                    change.consume()
-                    dragFraction = readerTrackFraction(change.position.y, size.height.toFloat(), thumbHeightPx)
-                    requests.trySend(dragFraction!!)
+            .drawBehind {
+                if (glowAlpha > 0f) {
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            listOf(Color.Transparent, activeColor.copy(alpha = 0.32f * glowAlpha)),
+                        ),
+                    )
                 }
             },
     ) {
@@ -89,26 +129,38 @@ fun ReaderPageProgressSlideBar(
         Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .offset(y = travel * (dragFraction ?: value))
-                .width(3.dp)
+                .offset {
+                    IntOffset(0, (travel * (dragFraction ?: fraction()).coerceIn(0f, 1f)).roundToPx())
+                }
+                .width((3 + 2 * glowAlpha).dp)
                 .height(thumbHeight)
-                .background(thumbColor ?: colors.textDark.copy(alpha = 0.38f)),
+                .background(
+                    lerp(
+                        thumbColor ?: colors.textDark.copy(alpha = 0.38f),
+                        activeColor,
+                        glowAlpha,
+                    ),
+                ),
         )
     }
 }
 
 @Composable
 fun ReaderPageProgressHint(
-    progress: ReaderPageProgress?,
+    progress: () -> ReaderPageProgress?,
     visible: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val colors = YamiboTheme.colors
-    val value = progress?.fraction?.coerceIn(0f, 1f) ?: return
     if (!visible) return
+    val colors = YamiboTheme.colors
+    val label by remember(progress) {
+        derivedStateOf {
+            progress()?.let { "${it.page}/${it.totalPages} ${(it.fraction.coerceIn(0f, 1f) * 100f).roundToInt()}%" }
+        }
+    }
 
     Text(
-        text = "${progress.page}/${progress.totalPages} ${(value * 100f).roundToInt()}%",
+        text = label ?: return,
         color = colors.textDark.copy(alpha = 0.46f),
         fontSize = 9.sp,
         lineHeight = 10.sp,

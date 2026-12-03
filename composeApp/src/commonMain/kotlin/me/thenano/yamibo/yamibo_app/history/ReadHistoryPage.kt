@@ -1,5 +1,6 @@
 package me.thenano.yamibo.yamibo_app.history
 
+import me.thenano.yamibo.yamibo_app.forum.rememberForumThreadOpener
 import androidx.compose.animation.*
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
@@ -26,6 +27,7 @@ import me.thenano.yamibo.yamibo_app.components.theme.YamiboTheme
 import me.thenano.yamibo.yamibo_app.favorite.*
 import me.thenano.yamibo.yamibo_app.forum.components.PageNavigation
 import me.thenano.yamibo.yamibo_app.history.components.*
+import me.thenano.yamibo.yamibo_app.components.feedback.YamiboErrorContent
 import me.thenano.yamibo.yamibo_app.i18n.i18n
 import me.thenano.yamibo.yamibo_app.navigation.LocalNavigator
 import me.thenano.yamibo.yamibo_app.performance.favoriteHistoryLoadPerf
@@ -50,6 +52,7 @@ fun ReadHistoryPage(reTapToken: Int = 0) {
     val favoriteRepository = LocalFavoriteRepository.current
     val favoriteSyncRepository = LocalFavoriteSyncRepository.current
     val navigator = LocalNavigator.current
+    val threadOpener = rememberForumThreadOpener()
     val scope = rememberCoroutineScope()
     val feedbackController = LocalAppFeedbackController.current
     val confirmationController = LocalAppConfirmationController.current
@@ -96,15 +99,7 @@ fun ReadHistoryPage(reTapToken: Int = 0) {
         if (reTapToken == 0) return@LaunchedEffect
         val topItem = (state as? HistoryState.Success)?.items?.firstOrNull() ?: return@LaunchedEffect
         when (topItem) {
-            is ThreadReadingHistory -> navigator.navigate(
-                IThreadReaderScreen(
-                    tid = topItem.threadId,
-                    title = topItem.threadName,
-                    threadType = topItem.threadType,
-                    authorId = topItem.authorId,
-                    initialPage = topItem.page
-                )
-            )
+            is ThreadReadingHistory -> threadOpener.openHistory(topItem)
             is ReadHistoryRepository.TagMangaReadingHistory -> navigator.navigate(
                 IImageReaderScreen(
                     tid = topItem.threadId,
@@ -117,10 +112,11 @@ fun ReadHistoryPage(reTapToken: Int = 0) {
                     tagName = topItem.tagName,
                     tagPage = topItem.tagPage,
                     tagThreads = emptyList(),
-                    initialPage = topItem.threadImagePageIndex + 1
+                    initialPage = topItem.threadImagePageIndex + 1,
+                    loadHistory = true
                 )
             )
-            is ReadHistoryRepository.TagCatalogReadingHistory -> navigator.navigate(
+            is ReadHistoryRepository.TagCatalogReadingHistory -> threadOpener.openCatalog(
                 IThreadReaderScreen(
                     tid = topItem.threadId,
                     title = topItem.threadTitle,
@@ -144,6 +140,7 @@ fun ReadHistoryPage(reTapToken: Int = 0) {
                     authorId = null,
                     imageList = emptyList(),
                     initialPage = topItem.threadImagePageIndex + 1,
+                    loadHistory = true,
                     rssSubscriptionId = topItem.subscriptionId,
                     rssTitle = topItem.subscriptionTitle,
                     rssQuery = topItem.subscriptionQuery,
@@ -151,7 +148,7 @@ fun ReadHistoryPage(reTapToken: Int = 0) {
                     rssThreads = emptyList(),
                 )
             )
-            is ReadHistoryRepository.RssCatalogReadingHistory -> navigator.navigate(
+            is ReadHistoryRepository.RssCatalogReadingHistory -> threadOpener.openCatalog(
                 IThreadReaderScreen(
                     tid = topItem.threadId,
                     title = topItem.threadTitle,
@@ -567,7 +564,7 @@ fun ReadHistoryPage(reTapToken: Int = 0) {
             when (val current = state) {
                 is HistoryState.Loading -> LoadingContent()
                 is HistoryState.Empty -> EmptyContent(mode)
-                is HistoryState.Error -> ErrorContent(current.message) { scope.launch { loadPage(currentPage) } }
+                is HistoryState.Error -> YamiboErrorContent(current.message, onRetry = { scope.launch { loadPage(currentPage) } })
                 is HistoryState.Success -> {
                     val totalPages = ceil(current.totalCount.toDouble() / PAGE_SIZE).toInt()
                     key(current.currentPage) {
@@ -605,6 +602,7 @@ fun ReadHistoryPage(reTapToken: Int = 0) {
                                 items(entries, key = { itemKey(it) }) { history ->
                                     when (history) {
                                         is ThreadReadingHistory -> ThreadHistoryItem(
+                                            threadOpener = threadOpener,
                                             history = history,
                                             pageMode = mode,
                                             selectedItems = selectedItems,
@@ -636,7 +634,6 @@ fun ReadHistoryPage(reTapToken: Int = 0) {
                                                 }
                                             },
             favoriteRefreshToken = effectiveFavoriteRefreshToken,
-                                            navigator = navigator
                                         )
                                         is ReadHistoryRepository.TagMangaReadingHistory -> TagHistoryItem(
                                             history = history,

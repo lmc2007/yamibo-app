@@ -1,6 +1,8 @@
 ﻿package me.thenano.yamibo.yamibo_app.navigation
 
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -18,6 +20,8 @@ import io.github.littlesurvival.dto.value.UserId
 import kotlinx.serialization.Serializable
 import me.thenano.yamibo.yamibo_app.LocalInAppLinkNavigationRepository
 import me.thenano.yamibo.yamibo_app.components.theme.YamiboTheme
+import me.thenano.yamibo.yamibo_app.forum.ForumThreadOpener
+import me.thenano.yamibo.yamibo_app.forum.rememberForumThreadOpener
 import me.thenano.yamibo.yamibo_app.forum.IForumScreen
 import me.thenano.yamibo.yamibo_app.i18n.i18n
 import me.thenano.yamibo.yamibo_app.repository.ReadHistoryRepository
@@ -27,6 +31,7 @@ import me.thenano.yamibo.yamibo_app.repository.inapplinknavigation.InAppLinkTarg
 import me.thenano.yamibo.yamibo_app.thread.detail.novel.INovelThreadDetailScreen
 import me.thenano.yamibo.yamibo_app.thread.detail.novel.components.ThreadTopBar
 import me.thenano.yamibo.yamibo_app.thread.detail.tag.ITagDetailScreen
+import me.thenano.yamibo.yamibo_app.thread.reader.IImageReaderScreen
 import me.thenano.yamibo.yamibo_app.thread.reader.ICommentReaderScreen
 import me.thenano.yamibo.yamibo_app.thread.reader.IThreadReaderScreen
 import me.thenano.yamibo.yamibo_app.userspace.IUserSpaceScreen
@@ -92,11 +97,14 @@ private sealed interface InAppLinkResolvingState {
     ) : InAppLinkResolvingState
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun InAppLinkResolvingScreen(url: String, context: InAppLinkContext) {
     val errorMessages = me.thenano.yamibo.yamibo_app.LocalForumErrorMessageResolver.current
     val colors = YamiboTheme.colors
+    val cardColors = CardDefaults.elevatedCardColors(containerColor = colors.creamSurface)
     val navigator = LocalNavigator.current
+    val threadOpener = rememberForumThreadOpener()
     val repository = LocalInAppLinkNavigationRepository.current
     var state by remember(url, context) { mutableStateOf<InAppLinkResolvingState>(InAppLinkResolvingState.Loading) }
     var progressText by remember(url, context) { mutableStateOf(i18n("準備定位")) }
@@ -109,7 +117,7 @@ private fun InAppLinkResolvingScreen(url: String, context: InAppLinkContext) {
             val result = repository.resolve(url, context) { progressText = it }
         ) {
             is InAppLinkResolveResult.Resolved -> {
-                val opened = navigator.navigateInAppLinkTarget(result.target, replaceCurrent = true)
+                val opened = navigator.navigateInAppLinkTarget(result.target, threadOpener, replaceCurrent = true)
                 if (!opened) {
                     state = InAppLinkResolvingState.Error(i18n("此連結暫不支援 App 內開啟"), result.target)
                 }
@@ -140,6 +148,7 @@ private fun InAppLinkResolvingScreen(url: String, context: InAppLinkContext) {
             when (val current = state) {
                 InAppLinkResolvingState.Loading -> {
                     ElevatedCard(
+                        colors = cardColors,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(16.dp),
                     ) {
@@ -151,12 +160,12 @@ private fun InAppLinkResolvingScreen(url: String, context: InAppLinkContext) {
                             Text(progressText, color = colors.brownPrimary, fontSize = 14.sp)
                             LinearProgressIndicator(
                                 modifier = Modifier.fillMaxWidth(),
-                                color = colors.brownDeep,
+                                color = colors.brownPrimary,
                                 trackColor = colors.brownPrimary.copy(alpha = 0.18f),
                             )
                             Text(
                                 text = url,
-                                color = colors.textDark.copy(alpha = 0.55f),
+                                color = colors.textOnSurface.copy(alpha = 0.72f),
                                 fontSize = 12.sp,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
@@ -167,6 +176,7 @@ private fun InAppLinkResolvingScreen(url: String, context: InAppLinkContext) {
 
                 is InAppLinkResolvingState.Error -> {
                     ElevatedCard(
+                        colors = cardColors,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(16.dp),
                     ) {
@@ -174,35 +184,39 @@ private fun InAppLinkResolvingScreen(url: String, context: InAppLinkContext) {
                             modifier = Modifier.padding(20.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            Text(i18n("定位失敗"), color = colors.textStrong, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                            Text(current.message, color = colors.brownPrimary, fontSize = 14.sp)
-                            Text(
-                                text = url,
-                                color = colors.textDark.copy(alpha = 0.55f),
-                                fontSize = 12.sp,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.End,
-                                verticalAlignment = Alignment.CenterVertically,
+                            Column(
+                                modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                current.fallbackTarget?.takeIf { it.canOpenInApp() }?.let { target ->
-                                    TextButton(onClick = { navigator.navigateInAppLinkTarget(target, replaceCurrent = true) }) {
-                                        Text(i18n("開啟替代頁"), color = colors.brownPrimary)
+                                Text(i18n("定位失敗"), color = colors.textStrong, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                                Text(current.message, color = colors.brownPrimary, fontSize = 14.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    text = url,
+                                    color = colors.textOnSurface.copy(alpha = 0.72f),
+                                    fontSize = 12.sp,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                ) {
+                                    current.fallbackTarget?.takeIf { it.canOpenInApp() }?.let { target ->
+                                        TextButton(onClick = { navigator.navigateInAppLinkTarget(target, threadOpener, replaceCurrent = true) }) {
+                                            Text(i18n("開啟替代頁"), color = colors.brownPrimary)
+                                        }
+                                    }
+                                    TextButton(onClick = { navigator.navigate(IPlatformWebView(url)) }) {
+                                        Text("WebView", color = colors.brownPrimary)
                                     }
                                 }
-                                TextButton(onClick = { navigator.navigate(IPlatformWebView(url)) }) {
-                                    Text("WebView", color = colors.brownPrimary)
-                                }
-                                OutlinedButton(
-                                    onClick = { attempt++ },
-                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.textStrong),
-                                ) {
-                                    Text(i18n("重試"))
-                                }
+                            }
+                            OutlinedButton(
+                                onClick = { attempt++ },
+                                modifier = Modifier.align(Alignment.End),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.textStrong),
+                            ) {
+                                Text(i18n("重試"))
                             }
                         }
                     }
@@ -212,8 +226,9 @@ private fun InAppLinkResolvingScreen(url: String, context: InAppLinkContext) {
     }
 }
 
-fun ComposableNavigator.navigateInAppLinkTarget(
+private fun ComposableNavigator.navigateInAppLinkTarget(
     target: InAppLinkTarget,
+    threadOpener: ForumThreadOpener,
     replaceCurrent: Boolean = false,
 ): Boolean {
     fun open(navigatable: Navigatable) {
@@ -222,6 +237,18 @@ fun ComposableNavigator.navigateInAppLinkTarget(
     when (target) {
         is InAppLinkTarget.ForumTarget -> open(
             IForumScreen(target.fid, target.title ?: "Forum ${target.fid.value}"),
+        )
+
+        is InAppLinkTarget.ForumThreadTarget -> threadOpener.open(
+            target.tid, target.title, target.fid, target.authorId, target.page, target.pid, replace = replaceCurrent,
+        )
+
+        is InAppLinkTarget.SmartComicPostTarget -> open(
+            IImageReaderScreen(
+                tid = target.thread.tid, postId = target.pid, fid = target.thread.fid,
+                threadTitle = target.thread.title, authorId = target.thread.author?.uid,
+                smartSeed = target.thread, linkedForumPage = target.page,
+            ),
         )
 
         is InAppLinkTarget.ThreadReaderTarget -> open(

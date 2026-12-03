@@ -1,5 +1,13 @@
 package me.thenano.yamibo.yamibo_app.profile.settings
 
+import me.thenano.yamibo.yamibo_app.profile.settings.bound.MangaChapterSeparatorsSetting
+import io.github.littlesurvival.YamiboForum
+import io.github.littlesurvival.dto.value.ForumId
+import me.thenano.yamibo.yamibo_app.forum.ForumReadingDialog
+import me.thenano.yamibo.yamibo_app.forum.label
+import me.thenano.yamibo.yamibo_app.profile.settings.components.SettingsItem
+import YamiboIcons
+
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -46,6 +54,7 @@ internal fun SettingsCategoryScreen(category: String) {
     val navigator = LocalNavigator.current
 
     val title = when (category) {
+        "forum_reading" -> i18n("板塊閱讀模式")
         "appearance" -> i18n("外觀")
         "language" -> i18n("語言")
         "novel_reader" -> i18n("小說閱讀器")
@@ -76,6 +85,15 @@ internal fun SettingsCategoryScreen(category: String) {
                 .padding(20.dp),
         ) {
             when (category) {
+                "forum_reading" -> {
+                    val settings = LocalAppSettingsRepository.current
+                    var editing by remember { mutableStateOf<ForumId?>(null) }
+                    YamiboForum.entries.forEach { forum ->
+                        SettingsItem(YamiboIcons.Book, forum.forumName,
+                            settings.forumReadingMode(forum.forumId).state().label(), { editing = forum.forumId })
+                    }
+                    editing?.let { ForumReadingDialog(it) { editing = null } }
+                }
                 "appearance" -> AppearanceContent(feedbackController)
                 "language" -> LanguageContent()
                 "novel_reader" -> NovelReaderContent()
@@ -223,6 +241,7 @@ private fun MangaReaderContent() {
 
     SectionLabel(i18n("觸控分區"))
     MangaTouchZoneSetting()
+    MangaChapterSeparatorsSetting()
     MangaReverseTouchZonesSetting()
 }
 
@@ -521,6 +540,7 @@ private fun SettingsActionRow(
 @Composable
 private fun SharedStorageFolderCard(
     folderLabel: String?,
+    canSelectFolder: Boolean,
     onSelectFolder: () -> Unit,
 ) {
     val colors = YamiboTheme.colors
@@ -550,19 +570,21 @@ private fun SharedStorageFolderCard(
                     color = colors.textDark.copy(alpha = 0.65f),
                     modifier = Modifier.weight(1f),
                 )
-                Spacer(Modifier.width(12.dp))
-                Surface(
-                    onClick = onSelectFolder,
-                    shape = RoundedCornerShape(8.dp),
-                    color = colors.brownLight.copy(alpha = 0.26f),
-                ) {
-                    Text(
-                        text = i18n(if (folderLabel == null) "選擇資料夾" else "變更資料夾"),
-                        fontSize = 13.sp,
-                        color = colors.brownDeep,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    )
+                if (canSelectFolder) {
+                    Spacer(Modifier.width(12.dp))
+                    Surface(
+                        onClick = onSelectFolder,
+                        shape = RoundedCornerShape(8.dp),
+                        color = colors.brownLight.copy(alpha = 0.26f),
+                    ) {
+                        Text(
+                            text = i18n(if (folderLabel == null) "選擇資料夾" else "變更資料夾"),
+                            fontSize = 13.sp,
+                            color = colors.brownDeep,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
                 }
             }
         }
@@ -640,6 +662,7 @@ private fun StorageContent(feedbackController: me.thenano.yamibo.yamibo_app.feed
 
     SharedStorageFolderCard(
         folderLabel = folderLabel,
+        canSelectFolder = folderActions.canSelectFolder,
         onSelectFolder = folderActions.selectFolder,
     )
     Spacer(Modifier.height(24.dp))

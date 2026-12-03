@@ -1,5 +1,7 @@
 ﻿package me.thenano.yamibo.yamibo_app.history
 
+import me.thenano.yamibo.yamibo_app.forum.rememberForumThreadOpener
+import me.thenano.yamibo.yamibo_app.forum.ForumThreadOpener
 import me.thenano.yamibo.yamibo_app.i18n.i18n
 
 import YamiboIcons
@@ -10,8 +12,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -21,7 +21,6 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import me.thenano.yamibo.yamibo_app.LocalFavoriteRepository
@@ -38,7 +37,6 @@ import me.thenano.yamibo.yamibo_app.repository.ContentCoverRepository
 import me.thenano.yamibo.yamibo_app.repository.ReadHistoryRepository
 import me.thenano.yamibo.yamibo_app.repository.ReadHistoryRepository.ThreadReadingHistory
 import me.thenano.yamibo.yamibo_app.components.theme.YamiboTheme
-import me.thenano.yamibo.yamibo_app.thread.detail.novel.INovelThreadDetailScreen
 import me.thenano.yamibo.yamibo_app.thread.detail.rss.IRssSearchSubscriptionDetailScreen
 import me.thenano.yamibo.yamibo_app.thread.detail.tag.ITagDetailScreen
 import me.thenano.yamibo.yamibo_app.thread.reader.IImageReaderScreen
@@ -76,29 +74,6 @@ internal fun EmptyContent(mode: PageMode) {
 }
 
 @Composable
-internal fun ErrorContent(message: String, onRetry: () -> Unit) {
-    val colors = YamiboTheme.colors
-    Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Text(
-            text = i18n("載入錯誤：{}", message),
-            fontSize = 14.sp,
-            color = colors.textDark.copy(alpha = 0.7f),
-        )
-        Spacer(Modifier.height(12.dp))
-        Button(
-            onClick = onRetry,
-            colors = ButtonDefaults.buttonColors(containerColor = colors.brownPrimary),
-        ) {
-            Text(i18n("重新載入"), color = Color.White)
-        }
-    }
-}
-
-@Composable
 internal fun ThreadHistoryItem(
     history: ThreadReadingHistory,
     pageMode: PageMode,
@@ -108,7 +83,7 @@ internal fun ThreadHistoryItem(
     onFavorite: () -> Unit,
     onFavoriteLongPress: () -> Unit,
     favoriteRefreshToken: Int,
-    navigator: ComposableNavigator,
+    threadOpener: ForumThreadOpener,
 ) {
     val favoriteRepository = LocalFavoriteRepository.current
     val target = remember(history) {
@@ -137,44 +112,8 @@ internal fun ThreadHistoryItem(
         isSelectMode = pageMode == PageMode.Select,
         isSelected = history in selectedItems,
         isFavorited = favoriteSelection?.item != null,
-        onClick = {
-            if (pageMode == PageMode.Select) {
-                onToggleSelection()
-            } else {
-                navigator.navigate(
-                    IThreadReaderScreen(
-                        tid = history.threadId,
-                        title = history.threadName,
-                        threadType = history.threadType,
-                        authorId = history.authorId,
-                        initialPage = history.page,
-                    )
-                )
-            }
-        },
-        onCoverClick = {
-            if (pageMode == PageMode.Select) {
-                onToggleSelection()
-            } else if (history.threadType == ReadHistoryRepository.ThreadEntryType.Novel) {
-                navigator.navigate(
-                    INovelThreadDetailScreen(
-                        tid = history.threadId,
-                        title = history.threadName,
-                        authorId = history.authorId,
-                    )
-                )
-            } else {
-                navigator.navigate(
-                    IThreadReaderScreen(
-                        tid = history.threadId,
-                        title = history.threadName,
-                        threadType = history.threadType,
-                        authorId = history.authorId,
-                        initialPage = history.page,
-                    )
-                )
-            }
-        },
+        onClick = { if (pageMode == PageMode.Select) onToggleSelection() else threadOpener.openHistory(history) },
+        onCoverClick = { if (pageMode == PageMode.Select) onToggleSelection() else threadOpener.openHistory(history) },
         onDelete = onDelete,
         onFavorite = onFavorite,
         onFavoriteLongPress = onFavoriteLongPress,
@@ -233,6 +172,7 @@ internal fun TagHistoryItem(
                         tagPage = history.tagPage,
                         tagThreads = emptyList(),
                         initialPage = history.threadImagePageIndex + 1,
+                        loadHistory = true,
                     )
                 )
             }
@@ -268,6 +208,7 @@ internal fun TagCatalogHistoryItem(
     favoriteRefreshToken: Int,
     navigator: ComposableNavigator,
 ) {
+    val threadOpener = rememberForumThreadOpener()
     val favoriteRepository = LocalFavoriteRepository.current
     val target = remember(history) {
         FavoriteTargetPayload.TagManga(
@@ -308,7 +249,7 @@ internal fun TagCatalogHistoryItem(
             if (pageMode == PageMode.Select) {
                 onToggleSelection()
             } else {
-                navigator.navigate(
+                threadOpener.openCatalog(
                     IThreadReaderScreen(
                         tid = history.threadId,
                         title = history.threadTitle,
@@ -386,6 +327,7 @@ internal fun RssHistoryItem(
                         authorId = null,
                         imageList = emptyList(),
                         initialPage = history.threadImagePageIndex + 1,
+                        loadHistory = true,
                         rssSubscriptionId = history.subscriptionId,
                         rssTitle = history.subscriptionTitle,
                         rssQuery = history.subscriptionQuery,
@@ -425,6 +367,7 @@ internal fun RssCatalogHistoryItem(
     favoriteRefreshToken: Int,
     navigator: ComposableNavigator,
 ) {
+    val threadOpener = rememberForumThreadOpener()
     val favoriteRepository = LocalFavoriteRepository.current
     val target = remember(history) {
         FavoriteTargetPayload.RssSearch(
@@ -466,7 +409,7 @@ internal fun RssCatalogHistoryItem(
             if (pageMode == PageMode.Select) {
                 onToggleSelection()
             } else {
-                navigator.navigate(
+                threadOpener.openCatalog(
                     IThreadReaderScreen(
                         tid = history.threadId,
                         title = history.threadTitle,

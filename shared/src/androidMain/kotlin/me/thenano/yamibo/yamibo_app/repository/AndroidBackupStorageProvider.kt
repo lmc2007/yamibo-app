@@ -51,7 +51,7 @@ class AndroidBackupStorageProvider(
                 )
             }
         }
-        appSettingsRepository.backupFolderUri.setValue(uri)
+        appSettingsRepository.selectBackupFolder(uri)
     }.map { }
 
     override suspend fun writeBackupFile(

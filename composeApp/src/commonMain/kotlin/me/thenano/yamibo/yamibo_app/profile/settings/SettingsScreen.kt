@@ -18,6 +18,7 @@ import me.thenano.yamibo.yamibo_app.navigation.LocalNavigator
 import me.thenano.yamibo.yamibo_app.profile.settings.access.IBackgroundAccessSetupScreen
 import me.thenano.yamibo.yamibo_app.profile.settings.backup.IBackupSettingsScreen
 import me.thenano.yamibo.yamibo_app.profile.settings.cloud.IAppSyncSettingsScreen
+import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncService
 import me.thenano.yamibo.yamibo_app.profile.settings.components.SettingsItem
 import me.thenano.yamibo.yamibo_app.profile.settings.update.IAppUpdateScreen
 import me.thenano.yamibo.yamibo_app.components.theme.YamiboTheme
@@ -76,6 +77,14 @@ internal fun SettingsScreen() {
             SettingsDivider()
 
             SettingsItem(
+                icon = YamiboIcons.Book,
+                title = i18n("板塊閱讀模式"),
+                subtitle = i18n("設定各板塊的帖子開啟方式"),
+                onClick = { navigator.navigate(ISettingsCategoryScreen("forum_reading")) },
+            )
+            SettingsDivider()
+
+            SettingsItem(
                 icon = YamiboIcons.Explore,
                 title = i18n("收藏管理"),
                 subtitle = i18n("管理類別、整理排序與收藏互動設定"),
@@ -109,8 +118,10 @@ internal fun SettingsScreen() {
 
             SettingsItem(
                 icon = YamiboIcons.CloudSync,
-                title = i18n("雲端同步"),
-                subtitle = i18n("同步設定、收藏與閱讀紀錄"),
+                title = i18n("雲端功能"),
+                titleStatus = if (AppSyncService.MODULE_ENABLED) null else i18n("暫不可用"),
+                subtitle = if (AppSyncService.MODULE_ENABLED) i18n("同步設定、收藏與閱讀紀錄") else null,
+                enabled = AppSyncService.MODULE_ENABLED,
                 onClick = { navigator.navigate(IAppSyncSettingsScreen()) },
             )
             SettingsDivider()

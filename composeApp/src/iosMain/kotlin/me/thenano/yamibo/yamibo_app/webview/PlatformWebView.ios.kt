@@ -5,11 +5,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.UIKitView
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.ObjCSignatureOverride
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
+import io.github.littlesurvival.fetch.FetchFactory
 import me.thenano.yamibo.yamibo_app.LocalAuthRepository
 import me.thenano.yamibo.yamibo_app.network.WKWebViewCookieBridge
 import platform.Foundation.NSURL
@@ -20,6 +29,7 @@ import platform.WebKit.WKWebView
 import platform.darwin.NSObject
 
 class PlatformNavigationDelegate(
+    private val scope: CoroutineScope,
     private val syncAuthCookies: Boolean,
     private val captureHtml: Boolean,
     private val onPageFinished: (String) -> Unit,
@@ -31,16 +41,37 @@ class PlatformNavigationDelegate(
     private val authCookieSync: () -> Unit,
     private val isSessionActive: () -> Boolean,
 ) : NSObject(), WKNavigationDelegateProtocol {
+    private var loadingTimeout: Job? = null
+
+    fun clearLoading() {
+        loadingTimeout?.cancel()
+        loadingTimeout = null
+        onLoadingChanged(false)
+    }
 
     @ObjCSignatureOverride
     override fun webView(webView: WKWebView, didStartProvisionalNavigation: WKNavigation?) {
+        if (!isSessionActive()) return
+        loadingTimeout?.cancel()
         onLoadingChanged(true)
+        loadingTimeout = scope.launch {
+            delay(15_000L)
+            if (isSessionActive()) onLoadingChanged(false)
+        }
+    }
+
+    @ObjCSignatureOverride
+    override fun webView(webView: WKWebView, didCommitNavigation: WKNavigation?) {
+        if (!isSessionActive()) return
+        // The document is visible; slow image/analytics requests must not cover the login form.
+        clearLoading()
+        webView.URL?.absoluteString?.let(onUrlChanged)
     }
 
     @ObjCSignatureOverride
     override fun webView(webView: WKWebView, didFinishNavigation: WKNavigation?) {
         if (!isSessionActive()) return
-        onLoadingChanged(false)
+        clearLoading()
         val currentUrl = webView.URL?.absoluteString ?: return
         onUrlChanged(currentUrl)
         webView.title?.let { onTitleChanged(it) }
@@ -81,7 +112,8 @@ class PlatformNavigationDelegate(
         didFailNavigation: WKNavigation?,
         withError: platform.Foundation.NSError
     ) {
-        onLoadingChanged(false)
+        if (!isSessionActive()) return
+        clearLoading()
         onLoadError(webView.URL?.absoluteString, withError.localizedDescription)
     }
 
@@ -91,7 +123,8 @@ class PlatformNavigationDelegate(
         didFailProvisionalNavigation: WKNavigation?,
         withError: platform.Foundation.NSError
     ) {
-        onLoadingChanged(false)
+        if (!isSessionActive()) return
+        clearLoading()
         onLoadError(webView.URL?.absoluteString, withError.localizedDescription)
     }
 }
@@ -115,6 +148,7 @@ actual fun PlatformWebViewContent(
     shouldOverrideUrlLoading: (String) -> Boolean,
 ) {
     val authRepo = LocalAuthRepository.current
+    val scope = rememberCoroutineScope()
     var webViewInstance by remember { mutableStateOf<WKWebView?>(null) }
     val released = remember { booleanArrayOf(false) }
     val initialUid = remember { authRepo.currentUser()?.uid }
@@ -124,6 +158,7 @@ actual fun PlatformWebViewContent(
 
     val delegate = remember {
         PlatformNavigationDelegate(
+            scope = scope,
             syncAuthCookies = syncAuthCookies,
             captureHtml = captureHtml,
             onPageFinished = onPageFinished,
@@ -155,6 +190,7 @@ actual fun PlatformWebViewContent(
         modifier = Modifier.fillMaxSize(),
         factory = {
             WKWebView().apply {
+                customUserAgent = FetchFactory.Device.MOBILE.userAgent
                 webViewInstance = this
                 this.navigationDelegate = delegate
                 if (!registerNavigation) {
@@ -162,8 +198,17 @@ actual fun PlatformWebViewContent(
                     accessibilityElementsHidden = true
                 }
                 if (syncAuthCookies) {
-                    authRepo.restoreCookiesToWebView {
-                        if (isSessionActive()) loadRequest(NSURLRequest(NSURL(string = url)))
+                    scope.launch {
+                        withTimeoutOrNull(3_000L) {
+                            suspendCancellableCoroutine<Unit> { continuation ->
+                                authRepo.restoreCookiesToWebView {
+                                    if (continuation.isActive) continuation.resume(Unit)
+                                }
+                            }
+                        }
+                        if (isSessionActive() && webViewInstance === this@apply) {
+                            loadRequest(NSURLRequest(NSURL(string = url)))
+                        }
                     }
                 } else {
                     loadRequest(NSURLRequest(NSURL(string = url)))
@@ -175,6 +220,8 @@ actual fun PlatformWebViewContent(
         },
         onRelease = {
             released[0] = true
+            delegate.clearLoading()
+            webViewInstance = null
             it.navigationDelegate = null
             it.stopLoading()
         },

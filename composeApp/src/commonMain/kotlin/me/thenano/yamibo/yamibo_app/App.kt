@@ -17,6 +17,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.input.pointer.pointerInput
@@ -28,6 +30,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import me.thenano.yamibo.yamibo_app.util.ArchivedImageFetcher
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
@@ -45,6 +48,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import me.thenano.yamibo.yamibo_app.components.font.getFontFamily
+import me.thenano.yamibo.yamibo_app.components.theme.LocalYamiboColors
+import me.thenano.yamibo.yamibo_app.components.theme.resolveYamiboColors
 import me.thenano.yamibo.yamibo_app.components.theme.YamiboSnackbarHost
 import me.thenano.yamibo.yamibo_app.components.theme.YamiboTheme
 import me.thenano.yamibo.yamibo_app.components.systembars.SystemBarsScope
@@ -133,8 +138,14 @@ fun HomeScreenContent(
 }
 
 @Composable
+@OptIn(coil3.annotation.ExperimentalCoilApi::class)
 fun App() {
     val errorMessages = LocalForumErrorMessageResolver.current
+    val downloads = LocalDownloadRepository.current
+    DisposableEffect(downloads) {
+        ArchivedImageFetcher.downloads.value = downloads
+        onDispose { ArchivedImageFetcher.downloads.compareAndSet(downloads, null) }
+    }
     val imageLoaderFactory = remember {
         { context: PlatformContext ->
             ImageLoader.Builder(context)
@@ -146,7 +157,11 @@ fun App() {
                 .components {
                     // Coil lazily retains this client for the singleton ImageLoader, allowing the
                     // in-memory WAF cookie to be reused without another app-level singleton.
-                    add(KtorNetworkFetcherFactory(httpClient = { HttpClientFactory.create() }))
+                    add(KtorNetworkFetcherFactory(
+                        httpClient = { HttpClientFactory.create() },
+                        concurrentRequestStrategy = { coil3.network.DeDupeConcurrentRequestStrategy() },
+                    ))
+                    add(ArchivedImageFetcher)
                     add(SvgDecoder.Factory())
                 }
                 .build()
@@ -201,7 +216,8 @@ fun App() {
     val stack = navigator.stack
     val poppingIdx by navigator.poppingIndex
     val duration = 250
-    var completedPushTopId by remember { mutableStateOf(stack.lastOrNull()?.id) }
+    val pushSequence = navigator.pushSequence
+    var completedPushSequence by remember(navigator) { mutableLongStateOf(pushSequence) }
     val signReminder = rememberSaveable(
         saver = Saver<LaunchSignReminderState, Boolean>(
             save = { it.suppressed },
@@ -253,8 +269,11 @@ fun App() {
 
     AppLocaleProvider(appLanguage) {
         val rootTextStyle = LocalTextStyle.current
+        val scheme = appSettingsRepository.themeScheme.state()
+        val colors = remember(scheme) { resolveYamiboColors(scheme.toScheme()) }
         CompositionLocalProvider(
             LocalTextStyle provides rootTextStyle.copy(fontFamily = appFontFamily),
+            LocalYamiboColors provides colors,
         ) {
             Surface(
                 modifier = Modifier.fillMaxSize(),
@@ -268,20 +287,15 @@ fun App() {
                     priority = -1,
                 )
                 val topIndex = stack.lastIndex
-                val topId = stack.lastOrNull()?.id
                 val renderPreviousForPush =
                     navigator.lastAction == NavAction.Push &&
                         topIndex > 0 &&
-                        completedPushTopId != topId
+                        completedPushSequence != pushSequence
                 stack.forEachIndexed { index, navigatable ->
                     val isPopping = index == poppingIdx
                     val isTop = index == stack.lastIndex
-                    val isNewPush =
-                        navigator.lastAction == NavAction.Push &&
-                            isTop &&
-                            !isPopping &&
-                            topIndex > 0 &&
-                            completedPushTopId != navigatable.id
+                    val active = index == if (poppingIdx >= 0) poppingIdx - 1 else topIndex
+                    val isNewPush = renderPreviousForPush && isTop && !isPopping
                     val shouldDraw =
                         isTop ||
                             isPopping ||
@@ -301,7 +315,7 @@ fun App() {
                             visibleState.targetState = true
                         }
 
-                        holder.SaveableStateProvider(navigatable.id) {
+                        holder.SaveableStateProvider(navigatable.id.value) {
                             AnimatedVisibility(
                                 visibleState = visibleState,
                                 enter = slideInHorizontally(
@@ -314,11 +328,12 @@ fun App() {
                                 ) + fadeOut(animationSpec = tween(duration)),
                                 modifier = Modifier
                                     .fillMaxSize()
+                                    .then(if (active) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() })
                                     .drawOnlyWhen(shouldDraw)
                                     .blockPointerPassthrough(isTop || isPopping)
                                     .zIndex(index.toFloat())
                             ) {
-                                SystemBarsScope(active = index == if (poppingIdx >= 0) poppingIdx - 1 else topIndex) {
+                                SystemBarsScope(active = active) {
                                     navigatable.Content()
                                 }
                             }
@@ -330,9 +345,9 @@ fun App() {
                                 navigator.completePop()
                             }
                         }
-                        if (isNewPush && visibleState.isIdle && visibleState.currentState && completedPushTopId != navigatable.id) {
-                            LaunchedEffect(navigatable.id) {
-                                completedPushTopId = navigatable.id
+                        if (isNewPush && visibleState.isIdle && visibleState.currentState) {
+                            LaunchedEffect(pushSequence) {
+                                completedPushSequence = pushSequence
                             }
                         }
                     }

@@ -6,6 +6,7 @@ import io.github.littlesurvival.dto.page.ThreadPage
 import io.github.littlesurvival.dto.value.TagId
 import io.github.littlesurvival.dto.value.ThreadId
 import io.github.littlesurvival.dto.value.UserId
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import me.thenano.yamibo.yamibo_app.repository.download.DownloadQueueEntry
 import me.thenano.yamibo.yamibo_app.repository.download.DownloadQueueSummary
@@ -13,6 +14,7 @@ import me.thenano.yamibo.yamibo_app.repository.download.DownloadStatus
 import me.thenano.yamibo.yamibo_app.repository.download.DownloadTaskKey
 import me.thenano.yamibo.yamibo_app.repository.download.DownloadedContentGroup
 import me.thenano.yamibo.yamibo_app.repository.download.DownloadedContentSummary
+import me.thenano.yamibo.yamibo_app.repository.download.MissingThreadImage
 import me.thenano.yamibo.yamibo_app.repository.download.RssMangaChapterDownloadKey
 import me.thenano.yamibo.yamibo_app.repository.download.RssMangaChapterManifest
 import me.thenano.yamibo.yamibo_app.repository.download.TagMangaChapterDownloadKey
@@ -23,6 +25,9 @@ import me.thenano.yamibo.yamibo_app.repository.download.ThreadPageDownloadManife
 interface DownloadRepository {
     val queue: StateFlow<List<DownloadQueueEntry>>
 
+    suspend fun openArchivedImage(uri: String): okio.Source
+    suspend fun archivedImageSource(uri: String): String?
+    suspend fun migrateImages(removeCorruptCbz: Boolean = false, onCorruptRemoved: () -> Unit = {}, onProgress: (Int, Int) -> Unit): Map<DownloadTaskKey, Throwable>
     suspend fun isStorageReady(): Boolean
     suspend fun getSummary(): DownloadQueueSummary
     suspend fun getDownloadedContentSummary(): DownloadedContentSummary
@@ -33,6 +38,16 @@ interface DownloadRepository {
     suspend fun getDownloadedPage(key: ThreadPageDownloadKey): ThreadPage?
     suspend fun getDownloadedRawPage(key: ThreadPageDownloadKey): ThreadPage?
     suspend fun getThreadPageImageBytes(key: ThreadPageDownloadKey, fileName: String): ByteArray?
+    /** True for a verified complete author scope, false for a locally readable subset. */
+    suspend fun chapterAvailability(chapters: List<ThreadSummary>): Map<ThreadId, Boolean> = emptyMap()
+    /** Pages already listed in the open legacy download folder, scoped to this thread and projection. */
+    suspend fun listedReaderPages(tid: ThreadId, author: UserId?): List<Int> = emptyList()
+    suspend fun downloadedPageForPost(tid: ThreadId, author: UserId?, pid: io.github.littlesurvival.dto.value.PostId): Int? = null
+    /** Observe only the durable local copy. Collecting never contacts the image host. */
+    fun observeLocalImage(image: MissingThreadImage): Flow<String?>
+    /** Fetch and persist one missing image after an explicit reader action. */
+    suspend fun retryImage(image: MissingThreadImage, failedLocalUri: String? = null): Result<String>
+    suspend fun retryArchivedImage(uri: String, failedLocalUri: String = uri): Result<String>
     suspend fun updateDownloadedPage(key: ThreadPageDownloadKey, page: ThreadPage): Boolean
     suspend fun getManifest(key: ThreadPageDownloadKey): ThreadPageDownloadManifest?
     suspend fun getTagMangaChapterImages(key: TagMangaChapterDownloadKey): List<String>?
@@ -52,12 +67,16 @@ interface DownloadRepository {
     suspend fun refreshTagMangaChapter(key: TagMangaChapterDownloadKey): YamiboResult<List<String>>
     suspend fun refreshRssMangaChapter(key: RssMangaChapterDownloadKey): YamiboResult<List<String>>
     suspend fun markThreadUpdateAvailable(tid: ThreadId, authorId: UserId? = null)
+    suspend fun removeItems(keys: Set<DownloadTaskKey>, tasksOnly: Boolean, onProgress: (Int) -> Unit = {}): Map<DownloadTaskKey, Throwable>
     suspend fun clearPage(key: ThreadPageDownloadKey): Result<Unit>
     suspend fun clearThread(key: ThreadPageDownloadKey): Result<Unit>
     suspend fun clearTagMangaChapter(key: TagMangaChapterDownloadKey): Result<Unit>
     suspend fun clearTagManga(tagId: TagId): Result<Unit>
     suspend fun clearRssMangaChapter(key: RssMangaChapterDownloadKey): Result<Unit>
     suspend fun clearRssManga(subscriptionId: Long): Result<Unit>
+    /** Cancel an unfinished task without deleting already downloaded content. */
+    suspend fun removeTask(key: DownloadTaskKey): Result<Unit>
+
     suspend fun retry(key: DownloadTaskKey): Result<Unit>
     fun pauseAll()
     fun resumeAll()
