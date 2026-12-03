@@ -15,7 +15,7 @@ import me.thenano.yamibo.yamibo_app.store.settings.SettingsStoreChangeSource
 internal class OperationRecordingSettingsStore(
     private val db: Database,
     private val delegate: SettingsStore,
-    private val recorder: AppSyncMutationRecorder,
+    internal val recorder: AppSyncMutationRecorder,
 ) : SettingsStore, SettingsStoreChangeSource {
     override fun settingRevisions(key: String): StateFlow<Long>? =
         if (isAppSyncLocalOnlySetting(key)) null else AppSyncScalarSettingsProjection.revisions

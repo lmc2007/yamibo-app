@@ -1,5 +1,6 @@
 package me.thenano.yamibo.yamibo_app.repository.appsync.domain
 
+import me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncBulkDeleteProofFields
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncDomainId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperation
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKind
@@ -249,7 +250,11 @@ internal class SyncDomainRegistry(
                 allowedFieldsByKind = mapOf(
                     SyncOperationKind.Put to putFields,
                     SyncOperationKind.Patch to patchFields,
-                    SyncOperationKind.Delete to emptySet(),
+                    SyncOperationKind.Delete to setOf(
+                        AppSyncBulkDeleteProofFields.SCOPE,
+                        AppSyncBulkDeleteProofFields.COUNT,
+                        AppSyncBulkDeleteProofFields.EXPIRES_AT,
+                    ),
                 ),
                 semanticValidator = { operation ->
                     runCatching {

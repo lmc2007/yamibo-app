@@ -577,7 +577,6 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
 }
 
 private const val TAG = "RssSearchSubscriptionRepository"
-private const val RSS_SUBSCRIPTION_DOMAIN = "rss.search-subscription"
 
 private fun defaultRssSearchJson() = Json {
     ignoreUnknownKeys = true

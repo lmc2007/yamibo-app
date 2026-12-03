@@ -24,6 +24,13 @@ import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncIdentityGen
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncPortabilityPolicy
 import me.thenano.yamibo.yamibo_app.repository.appsync.OperationRecordingSettingsStore
 import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
+import me.thenano.yamibo.yamibo_app.repository.rss.RSS_SUBSCRIPTION_DOMAIN
+import me.thenano.yamibo.yamibo_app.repository.rss.toSyncDraft
+import me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncBulkDeletePolicy
+import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncDomainId
+import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncEntityId
+import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKind
+import me.thenano.yamibo.yamibo_app.store.appsync.LocalSyncOperationDraft
 
 class BackupRepositoryImpl(
     private val db: Database,
@@ -604,6 +611,12 @@ class BackupRepositoryImpl(
                 } else {
                     emptySet()
                 }
+                val recorder = (settingsStore as? OperationRecordingSettingsStore)?.recorder
+                val overwrittenSubscriptions = if (mode == BackupRepository.RestoreMode.Overwrite && recorder != null) {
+                    rssChapterParentsByLocalId().values.toSet()
+                } else {
+                    emptySet()
+                }
                 if (mode == BackupRepository.RestoreMode.Overwrite) {
                     clearRestorableDataWithinTransaction()
                     if (settingsStore is OperationRecordingSettingsStore) {
@@ -706,6 +719,7 @@ class BackupRepositoryImpl(
                 itemIdMap[item.localId] = targetId
             }
 
+            val restoredSubscriptions = mutableListOf<LocalSyncOperationDraft>()
             backup.favorites.rssSubscriptions.forEach { subscription ->
                 val existing = if (mode == BackupRepository.RestoreMode.Merge) {
                     rssSubscriptionQueries.getAll().executeAsList().firstOrNull {
@@ -745,6 +759,31 @@ class BackupRepositoryImpl(
                     )
                 }
                 rssSubscriptionIdMap[subscription.localId] = targetId
+                if (recorder != null && (existing == null || subscription.updatedAt > existing.updatedAt)) {
+                    restoredSubscriptions += subscription.toSyncDraft().copy(
+                        entityGeneration = recorder.currentGeneration(RSS_SUBSCRIPTION_DOMAIN, subscription.syncId),
+                    )
+                }
+            }
+            if (recorder != null) {
+                recorder.recordBatch(restoredSubscriptions) {}
+                val restoredIds = backup.favorites.rssSubscriptions.mapTo(hashSetOf()) { it.syncId }
+                val removedIds = overwrittenSubscriptions - restoredIds
+                val domain = SyncDomainId(RSS_SUBSCRIPTION_DOMAIN)
+                val removals = removedIds.map { syncId ->
+                    LocalSyncOperationDraft(
+                        domainId = domain,
+                        entityId = SyncEntityId(syncId),
+                        kind = SyncOperationKind.Delete,
+                        fields = emptyMap(),
+                        entityGeneration = recorder.currentGeneration(RSS_SUBSCRIPTION_DOMAIN, syncId),
+                    )
+                }
+                if (removals.size > AppSyncBulkDeletePolicy.threshold(domain).absoluteCount) {
+                    recorder.recordAuthorizedDeleteBatch(removals, "backup:overwrite-rss") {}
+                } else {
+                    recorder.recordBatch(removals) {}
+                }
             }
 
             backup.favorites.itemCategories.forEach { ref ->

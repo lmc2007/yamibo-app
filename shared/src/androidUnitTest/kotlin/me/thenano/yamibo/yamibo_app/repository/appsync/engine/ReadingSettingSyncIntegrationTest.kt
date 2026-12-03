@@ -8,6 +8,10 @@ import kotlinx.serialization.json.Json
 import me.thenano.yamibo.yamibo_app.repository.BackupRepository
 import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType.ThreadPost
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupChapterState
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavorites
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupRssSearchSubscription
+import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType.RssSearchThread
+import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupReadingState
 import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterStateRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupRepositoryImpl
@@ -230,6 +234,74 @@ class ReadingSettingSyncIntegrationTest {
                 second.sync()
                 assertEquals(55, second.chapters.getEntry(ThreadPost, 42, 1)?.progressPercent)
                 assertNull(second.chapters.getEntry(ThreadPost, 42, 2))
+            }
+        }
+    }
+
+    @Test
+    fun restoredRssSubscriptionAndChapterSyncToAnotherDevicesLocalSubscriptionId() = runBlocking {
+        val remote = MemoryJournalRemote()
+        val binding = SyncAccountBinding("test-account")
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { firstDriver ->
+            JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { secondDriver ->
+                val first = Device(firstDriver, binding, remote, "first")
+                val second = Device(secondDriver, binding, remote, "second")
+                first.db.rssSearchSubscriptionQueries.insertSubscription(
+                    "Local only", "unrelated", null, null, 1, 1, 1, null, null, null, null, null, 0,
+                )
+                val subscription = BackupRssSearchSubscription(
+                    50, rssSearchSubscriptionSyncId("restored", null), "Restored", "restored", null, null, true, 1, 2,
+                )
+                val file = YamiboBackupFile(appVersionCode = 1, createdAt = 1,
+                    favorites = BackupFavorites(rssSubscriptions = listOf(subscription)),
+                    readingState = BackupReadingState(chapterState = listOf(
+                        BackupChapterState(RssSearchThread.name, 50, 123, "Chapter", false, 55, 4, 8, 5),
+                    )),
+                )
+                first.backup(file).restoreBackup("fixture", BackupRepository.RestoreMode.Merge).getOrThrow()
+                first.sync()
+                second.sync()
+                val firstSubscription = first.db.rssSearchSubscriptionQueries.getAll().executeAsList()
+                    .single { it.query == "restored" }
+                val secondSubscription = second.db.rssSearchSubscriptionQueries.getAll().executeAsList().single()
+                assertEquals("Restored", secondSubscription.title)
+                assertTrue(firstSubscription.id != secondSubscription.id)
+                assertEquals(55, second.chapters.getEntry(RssSearchThread, secondSubscription.id, 123)?.progressPercent)
+
+                first.backup(file.copy(favorites = BackupFavorites(), readingState = BackupReadingState()))
+                    .restoreBackup("fixture", BackupRepository.RestoreMode.Overwrite).getOrThrow()
+                first.sync()
+                second.sync()
+                assertTrue(second.db.rssSearchSubscriptionQueries.getAll().executeAsList().isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun confirmedOverwriteRemovesMoreThanTwentyRssSubscriptionsOnTheOtherDevice() = runBlocking {
+        val remote = MemoryJournalRemote()
+        val binding = SyncAccountBinding("test-account")
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { firstDriver ->
+            JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { secondDriver ->
+                val first = Device(firstDriver, binding, remote, "first")
+                val second = Device(secondDriver, binding, remote, "second")
+                val subscriptions = (1L..21L).map { id ->
+                    val query = "topic $id"
+                    BackupRssSearchSubscription(id, rssSearchSubscriptionSyncId(query, null), query, query,
+                        null, null, true, 1, 2)
+                }
+                val file = YamiboBackupFile(appVersionCode = 1, createdAt = 1,
+                    favorites = BackupFavorites(rssSubscriptions = subscriptions))
+                first.backup(file).restoreBackup("fixture", BackupRepository.RestoreMode.Merge).getOrThrow()
+                first.sync()
+                second.sync()
+                assertEquals(21, second.db.rssSearchSubscriptionQueries.getAll().executeAsList().size)
+
+                first.backup(file.copy(favorites = BackupFavorites()))
+                    .restoreBackup("fixture", BackupRepository.RestoreMode.Overwrite).getOrThrow()
+                first.sync()
+                second.sync()
+                assertTrue(second.db.rssSearchSubscriptionQueries.getAll().executeAsList().isEmpty())
             }
         }
     }
