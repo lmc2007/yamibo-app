@@ -11,8 +11,11 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import me.thenano.yamibo.yamibo_app.repository.BackupRepository
 import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType.ThreadPost
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupBookMark
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupChapterState
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupDetailNote
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavorites
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupReadingTimeStat
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupRssSearchSubscription
 import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType.RssSearchThread
 import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
@@ -53,6 +56,57 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ReadingSettingSyncIntegrationTest {
+    @Test
+    fun overwriteRestoresAnnotationsAndReadingTimeOnAnotherDevice() = runBlocking {
+        val remote = MemoryJournalRemote()
+        val binding = SyncAccountBinding("test-account")
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { firstDriver ->
+            JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { secondDriver ->
+                val first = Device(firstDriver, binding, remote, "first")
+                val second = Device(secondDriver, binding, remote, "second")
+                first.notes.saveNote(TargetType.NovelThread, 41, content = "Absent from backup")
+                first.sync()
+                second.sync()
+                assertEquals("Absent from backup", second.notes.getNote(TargetType.NovelThread, 41)?.content)
+
+                first.backup(readingRecordsBackup()).restoreBackup("fixture", BackupRepository.RestoreMode.Overwrite).getOrThrow()
+                first.sync()
+                second.sync()
+                assertNull(second.notes.getNote(TargetType.NovelThread, 41))
+                assertEquals("Restored", second.notes.getNote(TargetType.NovelThread, 42)?.content)
+                assertEquals("Chapter", second.db.localBookMarkQueries.getAll().executeAsList().single().title)
+                assertEquals(3000L, second.db.readingTimeStatQueries.getAll().executeAsList().single().durationMillis)
+            }
+        }
+    }
+
+    @Test
+    fun failedReadingRecordRestoreLeavesExistingDataAndOutboxUnchanged() = runBlocking {
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { driver ->
+            val device = Device(driver, SyncAccountBinding("test-account"), MemoryJournalRemote(), "first")
+            device.notes.saveNote(TargetType.NovelThread, 41, content = "Keep after rollback")
+            device.sync()
+
+            val result = device.backup(readingRecordsBackup()) { stage -> check(stage != "before-commit") }
+                .restoreBackup("fixture", BackupRepository.RestoreMode.Overwrite)
+
+            assertTrue(result.isFailure)
+            assertEquals("Keep after rollback", device.notes.getNote(TargetType.NovelThread, 41)?.content)
+            assertNull(device.notes.getNote(TargetType.NovelThread, 42))
+            assertTrue(device.db.localBookMarkQueries.getAll().executeAsList().isEmpty())
+            assertTrue(device.db.readingTimeStatQueries.getAll().executeAsList().isEmpty())
+            assertTrue(device.pendingOperations().isEmpty())
+        }
+    }
+
+    private fun readingRecordsBackup() = YamiboBackupFile(
+        appVersionCode = 1,
+        createdAt = 1,
+        notes = listOf(BackupDetailNote(TargetType.NovelThread.name, 42, 0, "Restored", 1, 1)),
+        bookmarks = listOf(BackupBookMark(ThreadPost.name, 42, 1, "Chapter", true, false, 1, 1)),
+        readingState = BackupReadingState(readingTimeStats = listOf(BackupReadingTimeStat("2026-12-03", 3000, 1))),
+    )
+
     @Test
     fun threadReadingOverrideAndResetSyncWithoutDeletingAnotherDevicesNote() = runBlocking {
         val binding = SyncAccountBinding("test-account")
@@ -392,7 +446,9 @@ class ReadingSettingSyncIntegrationTest {
         val notes = DetailNoteRepositoryImpl(db, recorder)
         private val engine = OperationSyncEngine(store, remote, state, nowMillis = { 100L }, ownerId = { name })
 
-        fun pendingSettingsOperations() = store.pendingOperations().filter { it.domainId.value == "settings" }
+        fun pendingOperations() = store.pendingOperations()
+
+        fun pendingSettingsOperations() = pendingOperations().filter { it.domainId.value == "settings" }
 
         fun backup(key: String, injectFailure: ((String) -> Unit)? = null) = backup(
             YamiboBackupFile(appVersionCode = 1, createdAt = 1L, settings = listOf(

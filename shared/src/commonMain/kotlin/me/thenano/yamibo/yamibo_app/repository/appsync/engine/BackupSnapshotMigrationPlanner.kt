@@ -7,6 +7,9 @@ import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncEntityId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKind
 import me.thenano.yamibo.yamibo_app.repository.appsync.appSyncThreadCoverOrNull
 import me.thenano.yamibo.yamibo_app.repository.appsync.isAppSyncLocalOnlySetting
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupBookMark
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupDetailNote
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupReadingTimeStat
 import me.thenano.yamibo.yamibo_app.repository.backup.YamiboBackupFile
 import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType
 import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterSyncKey
@@ -102,41 +105,8 @@ internal class BackupSnapshotMigrationPlanner {
                     ),
                 )
             }
-            snapshot.notes.forEach {
-                val entityId = "${it.targetType}|${it.targetId}|${it.authorId}"
-                add(
-                    put(
-                        "detail-note",
-                        entityId,
-                        mapOf(
-                            "targetType" to it.targetType,
-                            "targetId" to it.targetId.toString(),
-                            "authorId" to it.authorId.toString(),
-                            "content" to it.content,
-                            "createdAt" to it.createdAt.toString(),
-                            "updatedAt" to it.updatedAt.toString(),
-                        ),
-                    ),
-                )
-            }
-            snapshot.bookmarks.forEach {
-                add(
-                    put(
-                        "bookmark",
-                        "${it.targetType}|${it.parentId}|${it.targetId}",
-                        mapOf(
-                            "targetType" to it.targetType,
-                            "parentId" to it.parentId.toString(),
-                            "targetId" to it.targetId.toString(),
-                            "title" to it.title,
-                            "bookmarked" to it.bookmarked.toString(),
-                            "read" to it.read.toString(),
-                            "createdAt" to it.createdAt.toString(),
-                            "updatedAt" to it.updatedAt.toString(),
-                        ),
-                    ),
-                )
-            }
+            snapshot.notes.forEach { add(it.toSyncDraft()) }
+            snapshot.bookmarks.forEach { add(it.toSyncDraft()) }
             snapshot.readingState.threadHistory.forEach {
                 add(
                     put(
@@ -306,19 +276,7 @@ internal class BackupSnapshotMigrationPlanner {
                     chapter.totalPages, chapter.updatedAt,
                 )))
             }
-            snapshot.readingState.readingTimeStats.forEach {
-                add(
-                    put(
-                        "reading.time",
-                        it.dateKey,
-                        mapOf(
-                            "dateKey" to it.dateKey,
-                            "durationMillis" to it.durationMillis.toString(),
-                            "updatedAt" to it.updatedAt.toString(),
-                        ),
-                    ),
-                )
-            }
+            snapshot.readingState.readingTimeStats.forEach { add(it.toSyncDraft()) }
             snapshot.favoriteUpdates.events.forEach {
                 add(
                     put(
@@ -401,14 +359,6 @@ internal class BackupSnapshotMigrationPlanner {
             me.thenano.yamibo.yamibo_app.repository.backup.BackupSettingType.Enum -> "enum"
         }
 
-    private fun put(domain: String, entityId: String, fields: Map<String, String?>) =
-        LocalSyncOperationDraft(
-            domainId = SyncDomainId(domain),
-            entityId = SyncEntityId(entityId),
-            kind = SyncOperationKind.Put,
-            fields = fields,
-        )
-
     private fun relation(domain: String, entityId: String, fields: Map<String, String?>) =
         LocalSyncOperationDraft(
             domainId = SyncDomainId(domain),
@@ -417,3 +367,31 @@ internal class BackupSnapshotMigrationPlanner {
             fields = fields,
         )
 }
+
+internal fun BackupDetailNote.toSyncDraft() = put(
+    "detail-note", "$targetType|$targetId|$authorId", mapOf(
+        "targetType" to targetType, "targetId" to targetId.toString(), "authorId" to authorId.toString(),
+        "content" to content, "createdAt" to createdAt.toString(), "updatedAt" to updatedAt.toString(),
+    ),
+)
+
+internal fun BackupBookMark.toSyncDraft() = put(
+    "bookmark", "$targetType|$parentId|$targetId", mapOf(
+        "targetType" to targetType, "parentId" to parentId.toString(), "targetId" to targetId.toString(),
+        "title" to title, "bookmarked" to bookmarked.toString(), "read" to read.toString(),
+        "createdAt" to createdAt.toString(), "updatedAt" to updatedAt.toString(),
+    ),
+)
+
+internal fun BackupReadingTimeStat.toSyncDraft() = put(
+    "reading.time", dateKey, mapOf(
+        "dateKey" to dateKey, "durationMillis" to durationMillis.toString(), "updatedAt" to updatedAt.toString(),
+    ),
+)
+
+private fun put(domain: String, entityId: String, fields: Map<String, String?>) = LocalSyncOperationDraft(
+    domainId = SyncDomainId(domain),
+    entityId = SyncEntityId(entityId),
+    kind = SyncOperationKind.Put,
+    fields = fields,
+)

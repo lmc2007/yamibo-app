@@ -22,11 +22,13 @@ import me.thenano.yamibo.yamibo_app.util.time.currentLocalDateKeyAt
 import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncIdentityGenerator
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncPortabilityPolicy
+import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncMutationRecorder
 import me.thenano.yamibo.yamibo_app.repository.appsync.OperationRecordingSettingsStore
 import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
 import me.thenano.yamibo.yamibo_app.repository.rss.RSS_SUBSCRIPTION_DOMAIN
 import me.thenano.yamibo.yamibo_app.repository.rss.toSyncDraft
 import me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncBulkDeletePolicy
+import me.thenano.yamibo.yamibo_app.repository.appsync.engine.toSyncDraft
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncDomainId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncEntityId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKind
@@ -209,21 +211,8 @@ class BackupRepositoryImpl(
                 },
             ),
             settings = settings + comicProgress,
-            notes = noteQueries.getAll().executeAsList().map {
-                BackupDetailNote(it.targetType, it.targetId, it.authorId, it.content, it.createdAt, it.updatedAt)
-            },
-            bookmarks = bookmarkQueries.getAll().executeAsList().map {
-                BackupBookMark(
-                    targetType = it.targetType,
-                    parentId = it.parentId,
-                    targetId = it.targetId,
-                    title = it.title,
-                    bookmarked = it.bookmarked != 0L,
-                    read = it.read != 0L,
-                    createdAt = it.createdAt,
-                    updatedAt = it.updatedAt,
-                )
-            },
+            notes = snapshotNotes(),
+            bookmarks = snapshotBookmarks(),
             readingState = BackupReadingState(
                 threadHistory = readingQueries.getAllWithAnchors().executeAsList().map {
                     BackupThreadReadingHistory(
@@ -362,12 +351,53 @@ class BackupRepositoryImpl(
                         cleared = it.read < 0L,
                     )
                 },
-                readingTimeStats = readingTimeQueries.getAll().executeAsList().map {
-                    BackupReadingTimeStat(it.dateKey, it.durationMillis, it.updatedAt)
-                },
+                readingTimeStats = snapshotReadingTimes(),
             ),
             favoriteUpdates = createFavoriteUpdateSnapshot(),
         )
+    }
+
+    private fun snapshotNotes() = noteQueries.getAll().executeAsList().map {
+        BackupDetailNote(it.targetType, it.targetId, it.authorId, it.content, it.createdAt, it.updatedAt)
+    }
+
+    private fun snapshotBookmarks() = bookmarkQueries.getAll().executeAsList().map {
+        BackupBookMark(
+            it.targetType, it.parentId, it.targetId, it.title, it.bookmarked != 0L, it.read != 0L,
+            it.createdAt, it.updatedAt,
+        )
+    }
+
+    private fun snapshotReadingTimes() = readingTimeQueries.getAll().executeAsList().map {
+        BackupReadingTimeStat(it.dateKey, it.durationMillis, it.updatedAt)
+    }
+
+    private fun snapshotReadingRecords(): Map<Pair<SyncDomainId, SyncEntityId>, LocalSyncOperationDraft> =
+        (snapshotNotes().map { it.toSyncDraft() } + snapshotBookmarks().map { it.toSyncDraft() } +
+            snapshotReadingTimes().map { it.toSyncDraft() }).associateBy { it.domainId to it.entityId }
+
+    private fun recordRestoredReadingRecords(
+        recorder: AppSyncMutationRecorder,
+        before: Map<Pair<SyncDomainId, SyncEntityId>, LocalSyncOperationDraft>,
+        mode: BackupRepository.RestoreMode,
+    ) {
+        val after = snapshotReadingRecords()
+        recorder.recordBatch(after.filter { (key, draft) -> before[key] != draft }.values.map { draft ->
+            draft.copy(entityGeneration = recorder.currentGeneration(draft.domainId.value, draft.entityId.value))
+        }) {}
+
+        if (mode == BackupRepository.RestoreMode.Overwrite) {
+            val removals = (before.keys - after.keys).map { (domain, entity) ->
+                LocalSyncOperationDraft(
+                    domainId = domain,
+                    entityId = entity,
+                    kind = SyncOperationKind.Delete,
+                    fields = emptyMap(),
+                    entityGeneration = recorder.currentGeneration(domain.value, entity.value),
+                )
+            }
+            recorder.recordAuthorizedDeleteBatch(removals, "backup:overwrite-reading-records") {}
+        }
     }
 
     private fun createFavoriteUpdateSnapshot(): BackupFavoriteUpdates {
@@ -612,6 +642,7 @@ class BackupRepositoryImpl(
                     emptySet()
                 }
                 val recorder = (settingsStore as? OperationRecordingSettingsStore)?.recorder
+                val readingRecordsBeforeRestore = recorder?.let { snapshotReadingRecords() }
                 val overwrittenSubscriptions = if (mode == BackupRepository.RestoreMode.Overwrite && recorder != null) {
                     rssChapterParentsByLocalId().values.toSet()
                 } else {
@@ -1011,6 +1042,9 @@ class BackupRepositoryImpl(
                     return@stat
                 }
                 readingTimeQueries.upsert(it.dateKey, it.durationMillis, it.updatedAt)
+            }
+            if (recorder != null && readingRecordsBeforeRestore != null) {
+                recordRestoredReadingRecords(recorder, readingRecordsBeforeRestore, mode)
             }
 
             restoreFavoriteUpdates(
