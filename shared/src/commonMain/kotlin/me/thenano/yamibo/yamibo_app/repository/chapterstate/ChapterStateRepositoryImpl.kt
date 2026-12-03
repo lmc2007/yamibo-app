@@ -5,6 +5,7 @@ import app.cash.sqldelight.coroutines.mapToList
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
@@ -14,6 +15,7 @@ import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
 import me.thenano.yamibo.yamibo_app.LocalChapterState
 import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncMutationRecorder
+import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncScalarSettingsProjection
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncService
 import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
 import me.thenano.yamibo.yamibo_app.store.appsync.LocalSyncOperationDraft
@@ -56,6 +58,8 @@ class ChapterStateRepositoryImpl internal constructor(
     ): Flow<Map<Long, ChapterStateRepository.Entry>> =
         queries.getByParent(targetType.name, parentId)
             .asFlow()
+            // The background sync worker commits through a separate SQLite driver.
+            .combine(AppSyncScalarSettingsProjection.revisions) { query, _ -> query }
             .mapToList(Dispatchers.IO)
             .map { entries -> entries.associate { it.targetId to it.toEntry() } }
             .distinctUntilChanged()

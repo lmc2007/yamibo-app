@@ -3,7 +3,11 @@ package me.thenano.yamibo.yamibo_app.repository.appsync.engine
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import io.github.littlesurvival.dto.value.FormHash
 import io.github.littlesurvival.dto.value.ThreadId
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import me.thenano.yamibo.yamibo_app.repository.BackupRepository
 import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType.ThreadPost
@@ -41,6 +45,7 @@ import me.thenano.yamibo.yamibo_app.repository.settings.ReadingMode
 import me.thenano.yamibo.yamibo_app.repository.settings.SyncingImageReaderModeOverrideRepository
 import me.thenano.yamibo.yamibo_app.store.appsync.SqlDelightAppSyncOperationStore
 import me.thenano.yamibo.yamibo_app.store.settings.SettingsStore
+import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -320,6 +325,49 @@ class ReadingSettingSyncIntegrationTest {
 
             device.sync()
             assertEquals(listOf(false, true), remote.discoveryRequests)
+        }
+    }
+
+    @Test
+    fun backgroundSyncRefreshesAnOpenChapterListOnAnotherConnection() = runBlocking {
+        val file = Files.createTempFile("yamibo-appsync", ".db")
+        val url = "jdbc:sqlite:$file"
+        val remote = MemoryJournalRemote()
+        val binding = SyncAccountBinding("test-account")
+        try {
+            JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { writerDriver ->
+                JdbcSqliteDriver(url).use { workerDriver ->
+                    val writer = Device(writerDriver, binding, remote, "writer")
+                    val worker = Device(workerDriver, binding, remote, "worker")
+                    JdbcSqliteDriver(url).use { foregroundDriver ->
+                        val foreground = ChapterStateRepositoryImpl(Database(foregroundDriver))
+                        val updates = Channel<Boolean?>(Channel.UNLIMITED)
+                        val observer = launch {
+                            foreground.observeEntriesByParent(ThreadPost, 42L).collect { entries ->
+                                updates.send(entries[7L]?.read)
+                            }
+                        }
+                        try {
+                            assertNull(withTimeout(3_000) { updates.receive() })
+
+                            writer.chapters.setRead(ThreadPost, 42L, 7L, "Chapter", true)
+                            writer.sync()
+                            worker.sync()
+                            assertEquals(true, foreground.getEntry(ThreadPost, 42L, 7L)?.read)
+                            assertEquals(true, withTimeout(3_000) { updates.receive() })
+
+                            writer.chapters.clearTarget(ThreadPost, 42L, 7L)
+                            writer.sync()
+                            worker.sync()
+                            assertNull(withTimeout(3_000) { updates.receive() })
+                        } finally {
+                            observer.cancelAndJoin()
+                        }
+                    }
+                }
+            }
+        } finally {
+            Files.deleteIfExists(file)
         }
     }
 
