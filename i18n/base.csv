@@ -715,7 +715,7 @@ tip：長按可詳細編輯收藏路徑,Tip: Long press to edit the favorite pat
 直方圖,Histogram,直方圖,直方图
 確定,OK,確定,确定
 確定要刪除「{}」嗎？此操作無法復原。,"Are you sure you want to delete \{}\""? This cannot be undone.""",確定要刪除「{}」嗎？此操作無法復原。,确定要删除「{}」吗？此操作无法复原。
-確定要刪除所選的 {} 本小說嗎？此操作無法復原。,Are you sure you want to delete the selected {} novels? This cannot be undone.,確定要刪除所選的 {} 本小說嗎？此操作無法復原。,确定要删除所选的 {} 本小说吗？此操作无法复原。 / 最後更新 ,/Last updated, / 最後更新 , / 最后更新 
+確定要刪除所選的 {} 本小說嗎？此操作無法復原。,Are you sure you want to delete the selected {} novels? This cannot be undone.,確定要刪除所選的 {} 本小說嗎？此操作無法復原。,确定要删除所选的 {} 本小说吗？此操作无法复原。
 確定要取消收藏嗎,Are you sure you want to remove this favorite?,確定要取消收藏嗎,确定要取消收藏吗
 確定要清除雲端同步資料嗎？,Are you sure you want to delete the cloud sync data?,確定要清除雲端同步資料嗎？,确定要清除云端同步数据吗？
 確認強制上傳,Confirm force push,確認強制上傳,确认强制上传
@@ -1007,3 +1007,45 @@ tip：長按可詳細編輯收藏路徑,Tip: Long press to edit the favorite pat
 安全清理中,Cleaning safely,安全清理中,安全清理中
 正在自動修復過大的舊同步資料；可稍後重試，進度不會遺失,Automatically repairing oversized legacy sync data; retry later without losing progress,正在自動修復過大的舊同步資料；可稍後重試，進度不會遺失,正在自动修复过大的旧同步数据；稍后重试不会丢失进度
 {} 的資料無法安全轉移，請保留本機資料並查看復原詳情,{} data cannot be transferred safely; keep local data and review recovery details,{} 的資料無法安全轉移，請保留本機資料並查看復原詳情,{} 的数据无法安全转移，请保留本地数据并查看恢复详情
+雲端功能,Cloud features,雲端功能,云端功能
+暫不可用,Temporarily unavailable,暫不可用,暂不可用
+多選,Select,多選,多选
+取消選取,Cancel selection,取消選取,取消选择
+全不選,Deselect all,全不選,全不选
+取消全選,Deselect all,取消全選,取消全选
+反選,Invert selection,反選,反选
+已選取 {} 項,{} selected,已選取 {} 項,已选择 {} 项
+移除任務,Remove tasks,移除任務,移除任务
+刪除下載內容,Delete downloads,刪除下載內容,删除下载内容
+刪除整組下載內容,Delete group downloads,刪除整組下載內容,删除整组下载内容
+共 {} 項,{} items,共 {} 項,共 {} 项
+停止所選任務並從佇列移除，保留已下載的完整內容。,Stop and remove the selected tasks. Keep completed downloads.,停止所選任務並從佇列移除，保留已下載的完整內容。,停止所选任务并从队列移除，保留已下载的完整内容。
+刪除所選離線內容及圖片，此操作無法復原。,Delete the selected offline content and images. This cannot be undone.,刪除所選離線內容及圖片，此操作無法復原。,删除所选离线内容及图片，此操作无法恢复。
+已知圖片大小：{},Known image size: {},已知圖片大小：{},已知图片大小：{}
+處理中 {}/{},Processing {}/{},處理中 {}/{},处理中 {}/{}
+成功 {} 項，失敗 {} 項,{} succeeded; {} failed,成功 {} 項，失敗 {} 項,成功 {} 项，失败 {} 项
+查看結果,View results,查看結果,查看结果
+處理結果,Results,處理結果,处理结果
+成功,Succeeded,成功,成功
+失敗明細,Failure details,失敗明細,失败明细
+重試失敗項目,Retry failed items,重試失敗項目,重试失败项目
+下載任務正在處理，請稍後重試,The download is busy. Please try again later.,下載任務正在處理，請稍後重試,下载任务正在处理，请稍后重试
+任務已完成，請在下載內容管理中刪除,This task has completed. Delete it from downloaded content.,任務已完成，請在下載內容管理中刪除,任务已完成，请在下载内容管理中删除
+儲存資料夾已變更，請重新載入,The storage folder changed. Please reload.,儲存資料夾已變更，請重新載入,存储文件夹已变更，请重新加载
+下載內容未完全刪除，請重試,Some download files remain. Please retry.,下載內容未完全刪除，請重試,下载内容未完全删除，请重试
+下載任務正在移除，請稍後重試,The download is being removed. Please try again later.,下載任務正在移除，請稍後重試,下载任务正在移除，请稍后重试
+轉換舊版圖片,Convert legacy images,轉換舊版圖片,转换旧版图片
+按頁或章節將現有圖片轉為 CBZ。中斷後可以繼續。,Convert saved images to CBZ one page or chapter at a time. You can resume after an interruption.,按頁或章節將現有圖片轉為 CBZ。中斷後可以繼續。,按页或章节将现有图片转为 CBZ。中断后可以继续。
+轉換,Convert,轉換,转换
+圖片轉換完成,Image conversion complete,圖片轉換完成,图片转换完成
+轉換失敗,Conversion failed,轉換失敗,转换失败
+重新掃描下載資料夾,Rescan download folder,重新掃描下載資料夾,重新扫描下载文件夹
+共 {} 帖，圖片 {} 張,"{} threads, {} images",共 {} 帖，圖片 {} 張,共 {} 帖，图片 {} 张
+將已下載的散圖和 CBZ 匯入共用下載庫。確認新檔可讀後才移除舊檔，中斷後可以繼續。,Import loose images and CBZ downloads into the shared library. Originals are removed after verification. You can resume after an interruption.,將已下載的散圖和 CBZ 匯入共用下載庫。確認新檔可讀後才移除舊檔，中斷後可以繼續。,将已下载的散图和 CBZ 导入共用下载库。确认新文件可读后才移除旧文件，中断后可以继续。
+自動移除損壞的 CBZ,Automatically remove damaged CBZ files,自動移除損壞的 CBZ,自动移除损坏的 CBZ
+僅限本次轉換。保留正文、閱讀進度和可讀圖片，缺圖可重新下載。,"For this conversion only. Keeps text, reading progress and readable images. Missing images can be downloaded again.",僅限本次轉換。保留正文、閱讀進度和可讀圖片，缺圖可重新下載。,仅限本次转换。保留正文、阅读进度和可读图片，缺图可重新下载。
+已移除 {} 個損壞的 CBZ，缺圖可重新下載,Removed {} damaged CBZ files. Missing images can be downloaded again.,已移除 {} 個損壞的 CBZ，缺圖可重新下載,已移除 {} 个损坏的 CBZ，缺图可重新下载
+這張圖片缺少離線檔案,This image is missing from the download,這張圖片缺少離線檔案,这张图片缺少离线文件
+這張離線圖片無法讀取,This downloaded image could not be read,這張離線圖片無法讀取,这张离线图片无法读取
+下載失敗，請確認網路或登入狀態後再試。,Download failed. Check your connection or sign-in and try again.,下載失敗，請確認網路或登入狀態後再試。,下载失败，请确认网络或登录状态后再试。
+離線圖片,Offline image,離線圖片,离线图片

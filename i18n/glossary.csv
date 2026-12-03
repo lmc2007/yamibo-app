@@ -38,7 +38,8 @@ Message,Message,訊息,消息
 Password,Password,密碼,密码
 Profile,Profile,個人資料,个人资料
 RSS搜尋目錄,RSS search directory,RSS搜尋目錄,RSS搜索目录
-RSS搜尋目錄(#{}),RSS search directory (#{}),RSS搜尋目錄(#{}),RSS搜索目录(#{})清除圖片、頁面與其他暫存資料，釋放目前已使用的儲存空間。,"Clear images, pages, and other temporary data to free storage.",清除圖片、頁面與其他暫存資料，釋放目前已使用的儲存空間。,清除图片、页面与其他暂存资料，释放目前已使用的存储空间。
+RSS搜尋目錄(#{}),RSS search directory (#{}),RSS搜尋目錄(#{}),RSS搜索目录(#{})
+清除圖片、頁面與其他暫存資料，釋放目前已使用的儲存空間。,"Clear images, pages, and other temporary data to free storage.",清除圖片、頁面與其他暫存資料，釋放目前已使用的儲存空間。,清除图片、页面与其他暂存资料，释放目前已使用的存储空间。
 Save,Save,儲存,保存
 Search,Search,搜尋,搜索
 Settings,Settings,設定,设置
@@ -190,7 +191,7 @@ tip：長按可詳細編輯收藏路徑,Tip: Long press to edit favorite path in
 區間,Interval,區間,区间
 半自動簽到,Semi-automatic sign-in,半自動簽到,半自动签到
 全自動簽到,Automatic sign-in,全自動簽到,全自动签到
-偵測到今天尚未簽到時，程式會在背景開啟簽到頁並自動嘗試簽到；啟用補簽後也會一併處理。,When today's sign-in is missing, the app opens the sign-in page in the background and attempts to complete sign-in; enabled make-up sign-ins are handled too.,偵測到今天尚未簽到時，程式會在背景開啟簽到頁並自動嘗試簽到；啟用補簽後也會一併處理。,检测到今天尚未签到时，程序会在后台打开签到页并自动尝试签到；启用补签后也会一并处理。
+偵測到今天尚未簽到時，程式會在背景開啟簽到頁並自動嘗試簽到；啟用補簽後也會一併處理。,"When today's sign-in is missing, the app opens the sign-in page in the background and attempts to complete sign-in; enabled make-up sign-ins are handled too.",偵測到今天尚未簽到時，程式會在背景開啟簽到頁並自動嘗試簽到；啟用補簽後也會一併處理。,检测到今天尚未签到时，程序会在后台打开签到页并自动尝试签到；启用补签后也会一并处理。
 手動模式下不會自動簽到；自動模式才會依補簽偏好執行補簽。,Manual mode does not sign in automatically; automatic mode follows the make-up sign-in preference.,手動模式下不會自動簽到；自動模式才會依補簽偏好執行補簽。,手动模式下不会自动签到；自动模式才会按补签偏好执行补签。
 反轉觸控區域,Reverse touch zones,反轉觸控區域,反转触控区域
 取得小說作者資訊,Loading novel author info,取得小說作者資訊,获取小说作者信息
@@ -565,7 +566,6 @@ tip：長按可詳細編輯收藏路徑,Tip: Long press to edit favorite path in
 淺色模式,Light mode,淺色模式,浅色模式
 清空,Clear,清空,清空
 清空全選,Clear selection,清空全選,清空全选
-清除圖片、頁面與其他暫存資料，釋放目前已使用的儲存空間。,"Clear images, pages, and other temporary data to free storage.",清除圖片、頁面與其他暫存資料，釋放目前已使用的儲存空間。,清除图片、页面与其他暂存资料，释放目前已使用的存储空间。
 "清除圖片、頁面與其他暫存資料，釋放目前已使用的儲存空間。
 目前緩存大小：{}","Clear images, pages, and other temporary data to free up storage.
 Current cache size: {}","清除圖片、頁面與其他暫存資料，釋放目前已使用的儲存空間。
@@ -709,7 +709,7 @@ Current cache size: {}","清除圖片、頁面與其他暫存資料，釋放目�
 背景同步週期,Background sync interval,背景同步週期,后台同步周期
 自動進行補簽,Auto make-up sign-in,自動進行補簽,自动进行补签
 自定義頭銜,Custom title,自定義頭銜,自定义头衔
-若等待過久可重新載入,If the wait is too long, you can reload,若等待過久可重新載入,若等待过久可重新加载
+若等待過久可重新載入,"If the wait is too long, you can reload",若等待過久可重新載入,若等待过久可重新加载
 若裝置廠商額外限制背景執行，可從這裡進入系統 App 設定再調整。,"If your device manufacturer imposes additional restrictions on background execution, you can access system app settings here to adjust.",若裝置廠商額外限制背景執行，可從這裡進入系統 App 設定再調整。,若设备厂商额外限制后台运行，可从这里进入系统应用设置再调整。
 行距,Line spacing,行距,行距
 行距比例,Line spacing ratio,行距比例,行距比例
@@ -877,7 +877,7 @@ Current cache size: {}","清除圖片、頁面與其他暫存資料，釋放目�
 點擊檔案可還原,Tap a file to restore,點擊檔案可還原,点击文件可还原
 備份到網盤,Back up to cloud drive,備份到網盤,备份到网盘
 備份檔案將上傳至網盤的 yamibo 資料夾,Backup files are uploaded to the yamibo folder on your cloud drive,備份檔案將上傳至網盤的 yamibo 資料夾,备份文件将上传至网盘的 yamibo 文件夹
-開啟後，定期備份只上傳網盤，不再另外存到本機,When enabled, periodic backups are uploaded to the cloud drive only and are not saved locally,開啟後，定期備份只上傳網盤，不再另外存到本機,开启后，定期备份只上传网盘，不再另外存到本机
+開啟後，定期備份只上傳網盤，不再另外存到本機,"When enabled, periodic backups are uploaded to the cloud drive only and are not saved locally",開啟後，定期備份只上傳網盤，不再另外存到本機,开启后，定期备份只上传网盘，不再另外存到本机
 本地與網盤定期備份共用此上限,Local and cloud drive periodic backups share this limit,本地與網盤定期備份共用此上限,本地与网盘定期备份共用此上限
 網盤未登入，無法建立定期備份,Cloud drive is not signed in; periodic backup was not created,網盤未登入，無法建立定期備份,网盘未登录，无法建立定期备份
 本地備份檔案,Local backup files,本地備份檔案,本地备份文件
@@ -965,3 +965,42 @@ GitHub 直連,GitHub direct,GitHub 直連,GitHub 直连
 圖片操作失敗，請重試,Image action failed. Please try again.,圖片操作失敗，請重試,图片操作失败，请重试
 明確引用會歸回對應章節；其餘按發文順序顯示，不代表所討論章節。尚未讀取的頁面可能有更多回覆。,Explicit references link replies to chapters. Other replies use posting order and may discuss another chapter. Unread pages may contain more replies.,明確引用會歸回對應章節；其餘按發文順序顯示，不代表所討論章節。尚未讀取的頁面可能有更多回覆。,明确引用会归回对应章节；其余按发文顺序显示，不代表所讨论章节。尚未读取的页面可能有更多回复。
 讀取更多帖子頁面與引用回覆,Load more thread pages and referenced replies,讀取更多帖子頁面與引用回覆,读取更多帖子页面与引用回复
+暫時無法連線，請檢查網路設定後重試。,Unable to connect. Check your network settings and retry.,暫時無法連線，請檢查網路設定後重試。,暂时无法连接，请检查网络设置后重试。
+伺服器暫時無法完成請求，請稍後重試。,The server could not complete the request. Please retry later.,伺服器暫時無法完成請求，請稍後重試。,服务器暂时无法完成请求，请稍后重试。
+載入失敗，請稍後重試；若持續發生，請回報診斷詳情。,Loading failed. Retry later; if it persists report the diagnostic details.,載入失敗，請稍後重試；若持續發生，請回報診斷詳情。,加载失败，请稍后重试；若持续发生，请反馈诊断详情。
+查看診斷詳情,Show diagnostic details,查看診斷詳情,查看诊断详情
+收起診斷詳情,Hide diagnostic details,收起診斷詳情,收起诊断详情
+複製診斷詳情,Copy diagnostic details,複製診斷詳情,复制诊断详情
+已複製診斷詳情,Diagnostic details copied,已複製診斷詳情,已复制诊断详情
+版塊資料不完整，請重試,Forum data is incomplete. Please retry.,版塊資料不完整，請重試,版块数据不完整，请重试
+版塊暫無內容,This forum has no content yet.,版塊暫無內容,版块暂无内容
+獲取用戶資料逾時，請稍後重試,Loading your profile timed out. Please try again later.,獲取用戶資料逾時，請稍後重試,获取用户资料超时，请稍后重试
+板塊閱讀模式,Forum reading modes,板塊閱讀模式,版块阅读模式
+設定各板塊的帖子開啟方式,Choose how threads open in each forum,設定各板塊的帖子開啟方式,设置各版块的帖子打开方式
+小說閱讀,Novel reader,小說閱讀,小说阅读
+論壇模式,Forum mode,論壇模式,论坛模式
+智能漫畫,Smart Comic,智能漫畫,智能漫画
+升冪,Ascending,升冪,升序
+降冪,Descending,降冪,降序
+載入中,Loading,載入中,加载中
+搜尋分頁未前進,Search returned a repeated page,搜尋分頁未前進,搜索分页未前进
+缺少搜尋分頁識別碼,Search page identifier is missing,缺少搜尋分頁識別碼,缺少搜索分页标识
+下載 {} 話,Download {} chapters,下載 {} 話,下载 {} 话
+下載漫畫,Download manga,下載漫畫,下载漫画
+作品目錄共 {} 話,{} chapters in this work,作品目錄共 {} 話,作品目录共 {} 话
+加入下載佇列失敗,Could not queue the download,加入下載佇列失敗,加入下载队列失败
+整部作品,Entire work,整部作品,整部作品
+本話,Current chapter,本話,本话
+此話尚無可離線閱讀的圖片,No offline images for this chapter,此話尚無可離線閱讀的圖片,此话尚无可离线阅读的图片
+登入帳號已變更,The signed-in account has changed,登入帳號已變更,登录账号已变更
+目前找到 {} 話，目錄尚未確認完整,{} known chapters. The catalog is incomplete.,目前找到 {} 話，目錄尚未確認完整,目前找到 {} 话，目录尚未确认完整
+請先登入,Sign in first,請先登入,请先登录
+選取已知章節,Select known chapters,選取已知章節,选取已知章节
+這一頁尚未下載,This page is unavailable offline,這一頁尚未下載,这一页尚未下载
+開啟下載內容,Open downloaded content,開啟下載內容,打开下载内容
+缺少正文，僅可閱讀已下載圖片,Only downloaded images are available for this chapter,缺少正文，僅可閱讀已下載圖片,缺少正文，仅可阅读已下载图片
+繼續這部作品,Continue this work,繼續這部作品,继续这部作品
+可完整離線閱讀 {} 話,{} complete offline chapters,可完整離線閱讀 {} 話,可完整离线阅读 {} 话
+部分已下載,Partially downloaded,部分已下載,部分已下载
+顯示章節分隔頁,Show chapter transition pages,顯示章節分隔頁,显示章节分隔页
+已讀,Read,已讀,已读

@@ -17,7 +17,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import me.thenano.yamibo.yamibo_app.components.theme.YamiboTheme
@@ -26,9 +29,11 @@ import me.thenano.yamibo.yamibo_app.components.theme.YamiboTheme
 fun SettingsItem(
     icon: ImageVector,
     title: String,
-    subtitle: String,
+    subtitle: String?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    titleStatus: String? = null,
 ) {
     val colors = YamiboTheme.colors
 
@@ -38,6 +43,7 @@ fun SettingsItem(
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
+                enabled = enabled,
                 onClick = onClick,
             )
             .padding(horizontal = 20.dp, vertical = 18.dp),
@@ -46,15 +52,29 @@ fun SettingsItem(
         Icon(
             imageVector = icon,
             contentDescription = title,
-            tint = colors.brownPrimary,
+            tint = if (enabled) colors.brownPrimary else colors.textDark.copy(alpha = 0.55f),
             modifier = Modifier.size(24.dp),
         )
         Spacer(Modifier.width(20.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(text = title, fontSize = 16.sp, fontWeight = FontWeight.Medium, color = colors.textDark)
-            Spacer(Modifier.height(2.dp))
-            Text(text = subtitle, fontSize = 13.sp, color = colors.textDark.copy(alpha = 0.6f))
+            Text(
+                text = settingsItemLabel(title, titleStatus),
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Medium,
+                color = if (enabled) colors.textDark else colors.textDark.copy(alpha = 0.65f),
+            )
+            if (subtitle != null) {
+                Spacer(Modifier.height(2.dp))
+                Text(text = subtitle, fontSize = 13.sp, color = colors.textDark.copy(alpha = 0.6f))
+            }
         }
-        Text(">", color = colors.textDark.copy(alpha = 0.3f), fontSize = 14.sp)
+        if (enabled) Text(">", color = colors.textDark.copy(alpha = 0.3f), fontSize = 14.sp)
+    }
+}
+
+internal fun settingsItemLabel(title: String, status: String?) = buildAnnotatedString {
+    append(title)
+    if (status != null) {
+        withStyle(SpanStyle(fontSize = 12.sp, fontWeight = FontWeight.Normal)) { append("($status)") }
     }
 }

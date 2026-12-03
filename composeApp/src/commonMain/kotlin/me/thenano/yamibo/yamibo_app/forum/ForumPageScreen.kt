@@ -1,5 +1,6 @@
 package me.thenano.yamibo.yamibo_app.forum
 
+
 import me.thenano.yamibo.yamibo_app.LocalForumErrorMessageResolver
 import YamiboIcons
 import androidx.compose.animation.core.*
@@ -13,13 +14,9 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
-import io.github.littlesurvival.YamiboForum
 import io.github.littlesurvival.YamiboRoute
 import io.github.littlesurvival.core.YamiboResult
 import io.github.littlesurvival.dto.model.ThreadSummary
@@ -36,6 +33,8 @@ import me.thenano.yamibo.yamibo_app.LocalForumRepository
 import me.thenano.yamibo.yamibo_app.MainTab
 import me.thenano.yamibo.yamibo_app.components.controls.YamiboSingleSelectDialog
 import me.thenano.yamibo.yamibo_app.components.feedback.YamiboDetailedErrorContent
+import me.thenano.yamibo.yamibo_app.components.feedback.YamiboEmptyContent
+import me.thenano.yamibo.yamibo_app.components.feedback.shimmer
 import me.thenano.yamibo.yamibo_app.components.navigation.YamiboTopBar
 import me.thenano.yamibo.yamibo_app.components.navigation.YamiboTopBarIconAction
 import me.thenano.yamibo.yamibo_app.components.theme.YamiboTheme
@@ -43,8 +42,7 @@ import me.thenano.yamibo.yamibo_app.forum.components.*
 import me.thenano.yamibo.yamibo_app.forum.search.ISearchScreen
 import me.thenano.yamibo.yamibo_app.i18n.i18n
 import me.thenano.yamibo.yamibo_app.navigation.LocalNavigator
-import me.thenano.yamibo.yamibo_app.thread.detail.novel.INovelThreadDetailScreen
-import me.thenano.yamibo.yamibo_app.thread.reader.IThreadReaderScreen
+import me.thenano.yamibo.yamibo_app.navigation.ScreenId
 import me.thenano.yamibo.yamibo_app.userspace.IUserSpaceScreen
 import me.thenano.yamibo.yamibo_app.webview.action.IActionWebView
 
@@ -52,7 +50,7 @@ import me.thenano.yamibo.yamibo_app.webview.action.IActionWebView
 private sealed interface ForumState {
     data object Loading : ForumState
     data class Success(val page: ForumPage) : ForumState
-    data class Error(val message: String) : ForumState
+    data class Error(val message: String, val page: Int) : ForumState
 }
 
 private data class ForumPageSnapshot(
@@ -64,7 +62,7 @@ private data class ForumPageSnapshot(
 
 /** Main Forum Screen Entry */
 @Composable
-fun ForumPageScreen(fid: ForumId, name: String) {
+fun ForumPageScreen(fid: ForumId, name: String, screenId: ScreenId) {
     val errorMessages = LocalForumErrorMessageResolver.current
     val colors = YamiboTheme.colors
     val forumRepository = LocalForumRepository.current
@@ -81,6 +79,8 @@ fun ForumPageScreen(fid: ForumId, name: String) {
     var isRefreshing by remember { mutableStateOf(false) }
     var selectedOrderType by remember { mutableStateOf<OrderType?>(null) }
     var selectedFilterType by remember { mutableStateOf<FilterType?>(null) }
+    val threadOpener = rememberForumThreadOpener()
+    var chooseMode by remember { mutableStateOf(false) }
     var showOrderDialog by remember { mutableStateOf(false) }
     var showFilterDialog by remember { mutableStateOf(false) }
     var loadGeneration by remember { mutableIntStateOf(0) }
@@ -90,10 +90,9 @@ fun ForumPageScreen(fid: ForumId, name: String) {
         page: Int,
         filterType: FilterType? = selectedFilterType,
         orderType: OrderType? = selectedOrderType,
-        preferCache: Boolean = true,
         requestGeneration: Int = loadGeneration,
     ) {
-        val cached = if (preferCache) forumRepository.getCachedForumPage(fid, page, filterType, orderType) else null
+        val cached = forumRepository.getCachedForumPage(fid, page, filterType, orderType)
         if (cached != null) {
             if (requestGeneration != loadGeneration) return
             currentPage = cached.pageNav?.currentPage ?: page
@@ -110,7 +109,7 @@ fun ForumPageScreen(fid: ForumId, name: String) {
                     ForumState.Success(result.value)
                 }
 
-                else -> ForumState.Error(i18n(errorMessages.resolve(result)))
+                else -> ForumState.Error(i18n(errorMessages.resolve(result)), page)
             }
     }
 
@@ -144,18 +143,13 @@ fun ForumPageScreen(fid: ForumId, name: String) {
         pageHistory.clear()
         loadGeneration += 1
         val requestGeneration = loadGeneration
-        val cached = forumRepository.getCachedForumPage(fid, filterType = selectedFilterType, orderType = selectedOrderType)
-        if (cached != null) {
-            if (requestGeneration != loadGeneration) return@LaunchedEffect
-            currentPage = cached.pageNav?.currentPage ?: 1
-            state = ForumState.Success(cached)
-            return@LaunchedEffect
-        }
         loadPage(1, requestGeneration = requestGeneration)
     }
 
-    DisposableEffect(navigator) {
-        val handler = { restorePreviousPage() }
+    DisposableEffect(navigator, screenId) {
+        val handler = {
+            if (navigator.currentScreen.id == screenId) restorePreviousPage() else false
+        }
         navigator.backHandlers.add(handler)
         onDispose { navigator.backHandlers.remove(handler) }
     }
@@ -172,6 +166,7 @@ fun ForumPageScreen(fid: ForumId, name: String) {
                 }
             ForumTopBar(
                 title = forumName,
+                onReadingMode = { chooseMode = true },
                 onBack = { if (!restorePreviousPage()) navigator.pop() },
                 onSearch = { navigator.navigate(ISearchScreen(fid)) },
                 onPostThread = {
@@ -251,7 +246,7 @@ fun ForumPageScreen(fid: ForumId, name: String) {
                         message = current.message,
                         onRetry = {
                             state = ForumState.Loading
-                            scope.launch { loadPage(currentPage) }
+                            scope.launch { loadPage(current.page) }
                         }
                     )
 
@@ -265,13 +260,6 @@ fun ForumPageScreen(fid: ForumId, name: String) {
                                     forumRepository.fetchForum(fid, currentPage, selectedFilterType, selectedOrderType)
                                 ) {
                                     is YamiboResult.Success -> {
-                                        forumRepository.setCachedForumPage(
-                                            fid,
-                                            currentPage,
-                                            result.value,
-                                            selectedFilterType,
-                                            selectedOrderType,
-                                        )
                                         state = ForumState.Success(result.value)
                                     }
 
@@ -301,12 +289,7 @@ fun ForumPageScreen(fid: ForumId, name: String) {
                             onPinnedItemClick = { item ->
                                 when (item) {
                                     is PinnedItem.Thread -> {
-                                        navigator.navigate(
-                                            IThreadReaderScreen(
-                                                tid = item.tid,
-                                                title = item.title
-                                            )
-                                        )
+                                        threadOpener.open(item.tid, item.title)
                                     }
                                     is PinnedItem.Announcement -> {
                                         scope.launch {
@@ -319,22 +302,7 @@ fun ForumPageScreen(fid: ForumId, name: String) {
                                 }
                             },
                             onThreadClick = { thread ->
-                                if (YamiboForum.isNovelForum(fid)) {
-                                    navigator.navigate(
-                                        INovelThreadDetailScreen(
-                                            thread.tid,
-                                            thread.title,
-                                            thread.author?.uid
-                                        )
-                                    )
-                                } else {
-                                    navigator.navigate(
-                                        IThreadReaderScreen(
-                                            tid = thread.tid,
-                                            title = thread.title
-                                        )
-                                    )
-                                }
+                                threadOpener.open(thread.tid, thread.title, fid, summary = thread, neighbors = current.page.threads)
                             },
                             onAuthorClick = { user ->
                                 navigator.navigate(IUserSpaceScreen(user.uid, user.name))
@@ -366,6 +334,7 @@ fun ForumPageScreen(fid: ForumId, name: String) {
     }
 
     val currentForumPage = (state as? ForumState.Success)?.page
+    if (chooseMode) ForumReadingDialog(fid) { chooseMode = false }
     if (showOrderDialog && currentForumPage != null) {
         ForumOrderDialog(
             options = currentForumPage.orderType.orEmpty(),
@@ -396,6 +365,7 @@ private fun ForumTopBar(
     isFavorite: Boolean,
     onBack: () -> Unit,
     onSearch: () -> Unit,
+    onReadingMode: () -> Unit,
     onPostThread: () -> Unit,
     onStarClick: () -> Unit,
     onHomeClick: () -> Unit,
@@ -409,14 +379,17 @@ private fun ForumTopBar(
         titleFontSize = 18,
         onBack = onBack,
     ) {
-            YamiboTopBarIconAction(YamiboIcons.Search, i18n("搜尋"), onSearch, iconSize = 28)
-            Box(modifier = Modifier.offset(y = 0.dp)) {
+            YamiboTopBarIconAction(
+                YamiboIcons.Search, i18n("搜尋"), onSearch,
+                iconSize = 28, iconModifier = Modifier.offset(y = 6.dp),
+            )
+            Box {
                 IconButton(onClick = { showMenu = true }) {
                     Icon(
                         imageVector = YamiboIcons.ThreeDots,
                         contentDescription = i18n("更多"),
                         tint = Color.White,
-                        modifier = Modifier.size(24.dp)
+                        modifier = Modifier.size(24.dp).offset(y = 1.dp)
                     )
                 }
                 DropdownMenu(
@@ -424,6 +397,13 @@ private fun ForumTopBar(
                     onDismissRequest = { showMenu = false },
                     modifier = Modifier.background(colors.creamSurface)
                 ) {
+                    DropdownMenuItem(
+                        text = { Text(i18n("板塊閱讀模式"), color = colors.textStrong) },
+                        leadingIcon = {
+                            Icon(YamiboIcons.Setting, contentDescription = null, tint = colors.brownPrimary)
+                        },
+                        onClick = { showMenu = false; onReadingMode() },
+                    )
                     DropdownMenuItem(
                         text = { Text(i18n("發表帖子"), color = colors.textStrong) },
                         leadingIcon = {
@@ -540,6 +520,15 @@ private fun ForumContent(
                 )
             }
 
+            if (forumPage.subForums.isEmpty() && forumPage.pinnedItems.isEmpty() && forumPage.threads.isEmpty()) {
+                item {
+                    YamiboEmptyContent(
+                        message = i18n("版塊暫無內容"),
+                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 80.dp),
+                    )
+                }
+            }
+
             /** page navigation */
             if (forumPage.pageNav != null) {
                 item { PageNavigation(pageNav = forumPage.pageNav!!, onPageChange = onPageChange) }
@@ -619,8 +608,7 @@ private fun ForumLoadingSkeleton() {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val widthPx = with(LocalDensity.current) { maxWidth.toPx() }
         val shimmerAnim = rememberInfiniteTransition(label = "forum_shimmer")
-        val shimmerX by
-        shimmerAnim.animateFloat(
+        val shimmerX = shimmerAnim.animateFloat(
             initialValue = -widthPx,
             targetValue = widthPx * 2f,
             animationSpec = infiniteRepeatable(tween(1200, easing = LinearEasing)),
@@ -638,7 +626,7 @@ private fun ForumLoadingSkeleton() {
                         Modifier.fillMaxWidth()
                             .height(70.dp)
                             .clip(RoundedCornerShape(14.dp))
-                            .shimmer(shimmerX, shimmerColor)
+                            .shimmer(shimmerColor, shimmerX)
                 )
             }
             items(6) {
@@ -647,29 +635,12 @@ private fun ForumLoadingSkeleton() {
                         Modifier.fillMaxWidth()
                             .height(100.dp)
                             .clip(RoundedCornerShape(16.dp))
-                            .shimmer(shimmerX, shimmerColor)
+                            .shimmer(shimmerColor, shimmerX)
                 )
             }
         }
     }
 }
-
-/** Shimmer modifier */
-private fun Modifier.shimmer(translateX: Float, baseColor: Color): Modifier =
-    this.drawBehind {
-        val brush =
-            Brush.linearGradient(
-                colors =
-                    listOf(
-                        baseColor.copy(alpha = 0.25f),
-                        baseColor.copy(alpha = 0.50f),
-                        baseColor.copy(alpha = 0.25f),
-                    ),
-                start = Offset(translateX, 0f),
-                end = Offset(translateX + size.width, size.height)
-            )
-        drawRect(brush)
-    }
 
 /** Error content */
 @Composable
