@@ -188,7 +188,11 @@ internal class AppSyncRecoveryOperationStager(
                 entityGeneration = source.entityGeneration,
                 kind = replacement.kind,
                 fields = replacement.fields,
-                causalContext = source.causalContext,
+                causalContext = if (replacement.compensatingCleanup) {
+                    source.causalContext.advance(source.replicaKey, source.sequence)
+                } else {
+                    source.causalContext
+                },
                 createdAtEpochMillis = source.createdAtEpochMillis,
                 origin = origin,
                 bulkDeleteAuthorizationId = source.bulkDeleteAuthorizationId,

@@ -457,13 +457,28 @@ internal class OperationSyncEngine(
                 .sortedBy { it.checkpointId }
 
             if (legacyMigrationCandidate) {
+                val discoveredReplicas = loaded.mapTo(hashSetOf()) { SyncReplicaKey(it.payload.deviceId, it.payload.deviceEpoch).stableKey }
+                if (!discoveredReplicas.containsAll(cloud.indexedReplicaKeys)) {
+                    return OperationSyncResult.RetryScheduled(
+                        "Cannot verify legacy operations while an indexed journal is unavailable",
+                    )
+                }
                 // legacyMigrationCandidate forces an authoritative discovery above. A missing own
                 // journal is therefore also verified absence, which covers installations whose
                 // first oversized journal was rejected before any blog could be created.
+                val pendingLegacyOperations = store.pendingOperations()
                 val verifiedOwnOperationIds = ownJournal?.payload?.operations.orEmpty()
                     .mapTo(hashSetOf()) { it.operationId }
+                // A verified checkpoint may already contain an operation that compaction removed
+                // from the current journal. Preserve its remote-present cleanup semantics.
+                pendingLegacyOperations.filter { operation ->
+                    cloud.checkpoints.any { checkpoint ->
+                        checkpoint.envelope.payload.accountBinding == accountBinding &&
+                            checkpoint.envelope.payload.coverage.includes(operation)
+                    }
+                }.mapTo(verifiedOwnOperationIds) { it.operationId }
                 val legacyClassifications = legacyClassifier.classify(
-                    pending = store.pendingOperations(),
+                    pending = pendingLegacyOperations,
                     verifiedRemoteOperationIds = verifiedOwnOperationIds,
                     authoritativeAbsence = true,
                 )

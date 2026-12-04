@@ -5,6 +5,7 @@ import me.thenano.yamibo.yamibo_app.Database
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncDomainId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncEntityId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperation
+import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationId
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncPortabilityPolicy
 
 internal interface SyncDomainMaterializer {
@@ -70,6 +71,31 @@ internal class SqlDelightSyncDomainStateAdapter(
             operations = listOf(operation),
         )
         result.entities.values.forEach(::persist)
+    }
+
+    fun replaceRecoveryOperations(
+        obsoleteIds: Set<SyncOperationId>,
+        replacements: List<SyncOperation>,
+    ) {
+        queries.getResolvedEntities().executeAsList().forEach { row ->
+            val entity = decodeEntity(row.encodedState)
+            val fields = entity.fields.filterValues { it.operation.operationId !in obsoleteIds }
+            val relation = entity.relationOperation?.takeUnless { it.operationId in obsoleteIds }
+            val tombstone = entity.tombstone?.takeUnless { it.operationId in obsoleteIds }
+            if (fields != entity.fields || relation != entity.relationOperation || tombstone != entity.tombstone) {
+                persist(entity.copy(
+                    fields = fields,
+                    relationPresent = entity.relationPresent.takeIf { relation != null },
+                    relationOperation = relation,
+                    tombstone = tombstone,
+                ))
+            }
+        }
+        replacements.forEach { operation ->
+            val result = reducer.reduce(entityState(operation.domainId, operation.entityId), listOf(operation))
+            check(result.quarantined.isEmpty()) { "Recovery replacement cannot be reduced safely" }
+            result.entities.values.forEach(::persist)
+        }
     }
 
     override fun reconcileProjections() {
