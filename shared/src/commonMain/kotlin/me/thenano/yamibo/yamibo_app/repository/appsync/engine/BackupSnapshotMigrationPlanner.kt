@@ -9,6 +9,7 @@ import me.thenano.yamibo.yamibo_app.repository.appsync.appSyncThreadCoverOrNull
 import me.thenano.yamibo.yamibo_app.repository.appsync.isAppSyncLocalOnlySetting
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupBookMark
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupDetailNote
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupReadingState
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupReadingTimeStat
 import me.thenano.yamibo.yamibo_app.repository.backup.YamiboBackupFile
 import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType
@@ -38,7 +39,7 @@ internal class BackupSnapshotMigrationPlanner {
         val items = snapshot.favorites.items.associateBy { it.localId }
         val rssSubscriptionSyncIds = snapshot.favorites.rssSubscriptions
             .associate { it.localId to it.syncId }
-        var skippedOrphanRssHistoryCount = 0
+        val readingHistory = planReadingHistory(snapshot.readingState, rssSubscriptionSyncIds)
         val drafts = buildList {
             snapshot.settings.filterNot { isAppSyncLocalOnlySetting(it.key) }.forEach {
                 add(put("settings", it.key, mapOf("type" to it.type.serialName(), "value" to it.value)))
@@ -107,165 +108,7 @@ internal class BackupSnapshotMigrationPlanner {
             }
             snapshot.notes.forEach { add(it.toSyncDraft()) }
             snapshot.bookmarks.forEach { add(it.toSyncDraft()) }
-            snapshot.readingState.threadHistory.forEach {
-                add(
-                    put(
-                        "reading.thread",
-                        "${it.threadId}|${it.threadType}|${it.authorId}|${it.historyOrigin}",
-                        mapOf(
-                            "threadId" to it.threadId.toString(),
-                            "threadType" to it.threadType,
-                            "authorId" to it.authorId.toString(),
-                            "historyOrigin" to it.historyOrigin,
-                            "threadName" to it.threadName,
-                            "threadCover" to appSyncThreadCoverOrNull(it.threadCover),
-                            "forumName" to it.forumName,
-                            "forumId" to it.forumId?.toString(),
-                            "page" to it.page.toString(),
-                            "postId" to it.postId.toString(),
-                            "postTitle" to it.postTitle,
-                            "anchorPostId" to it.anchorPostId.toString(),
-                            "anchorPostRatio" to it.anchorPostRatio?.toString(),
-                            "anchorBlockId" to it.anchorBlockId,
-                            "anchorBlockType" to it.anchorBlockType,
-                            "anchorBlockRatio" to it.anchorBlockRatio?.toString(),
-                            "globalScrollY" to it.globalScrollY?.toString(),
-                            "viewportHeight" to it.viewportHeight?.toString(),
-                            "firstVisibleItemIndex" to it.firstVisibleItemIndex?.toString(),
-                            "firstVisibleItemOffset" to it.firstVisibleItemOffset?.toString(),
-                            "lastVisitTime" to it.lastVisitTime.toString(),
-                            "lastUpdatedTime" to it.lastUpdatedTime?.toString(),
-                        ).withReaderAnchorFields(it.floorAuthor, it.imageSource, it.imageOccurrence),
-                    ),
-                )
-            }
-            snapshot.readingState.imageHistory.forEach {
-                add(
-                    put(
-                        "reading.image",
-                        it.postId.toString(),
-                        mapOf(
-                            "postId" to it.postId.toString(),
-                            "threadId" to it.threadId.toString(),
-                            "pageIndex" to it.pageIndex.toString(),
-                            "totalPages" to it.totalPages.toString(),
-                            "firstVisibleItemIndex" to it.firstVisibleItemIndex?.toString(),
-                            "firstVisibleItemOffset" to it.firstVisibleItemOffset?.toString(),
-                            "lastVisitTime" to it.lastVisitTime.toString(),
-                        ).withReaderAnchorFields(it.floorPid, it.sourceId, it.imageOccurrence, it.forumPage, it.scopeAuthor),
-                    ),
-                )
-            }
-            snapshot.readingState.tagMangaHistory.forEach {
-                add(
-                    put(
-                        "reading.tag-manga",
-                        it.tagId.toString(),
-                        mapOf(
-                            "tagId" to it.tagId.toString(),
-                            "tagName" to it.tagName,
-                            "tagPage" to it.tagPage.toString(),
-                            "threadId" to it.threadId.toString(),
-                            "threadTitle" to it.threadTitle,
-                            "threadImagePageIndex" to it.threadImagePageIndex.toString(),
-                            "threadImageTotalPages" to it.threadImageTotalPages.toString(),
-                            "firstVisibleItemIndex" to it.firstVisibleItemIndex?.toString(),
-                            "firstVisibleItemOffset" to it.firstVisibleItemOffset?.toString(),
-                            "lastVisitTime" to it.lastVisitTime.toString(),
-                            "coverUrl" to it.coverUrl,
-                        ),
-                    ),
-                )
-            }
-            snapshot.readingState.tagCatalogHistory.forEach {
-                add(
-                    put(
-                        "reading.tag-catalog",
-                        it.tagId.toString(),
-                        mapOf(
-                            "tagId" to it.tagId.toString(),
-                            "tagName" to it.tagName,
-                            "tagPage" to it.tagPage.toString(),
-                            "threadId" to it.threadId.toString(),
-                            "threadTitle" to it.threadTitle,
-                            "threadPage" to it.threadPage.toString(),
-                            "postId" to it.postId.toString(),
-                            "postTitle" to it.postTitle,
-                            "authorId" to it.authorId?.toString(),
-                            "anchorPostId" to it.anchorPostId.toString(),
-                            "anchorPostRatio" to it.anchorPostRatio?.toString(),
-                            "anchorBlockId" to it.anchorBlockId,
-                            "anchorBlockType" to it.anchorBlockType,
-                            "anchorBlockRatio" to it.anchorBlockRatio?.toString(),
-                            "viewportHeight" to it.viewportHeight?.toString(),
-                            "firstVisibleItemIndex" to it.firstVisibleItemIndex?.toString(),
-                            "firstVisibleItemOffset" to it.firstVisibleItemOffset?.toString(),
-                            "lastVisitTime" to it.lastVisitTime.toString(),
-                            "coverUrl" to it.coverUrl,
-                        ),
-                    ),
-                )
-            }
-            snapshot.readingState.rssSearchHistory.forEach {
-                val syncId = rssSubscriptionSyncIds[it.subscriptionId] ?: run {
-                    skippedOrphanRssHistoryCount++
-                    return@forEach
-                }
-                add(
-                    put(
-                        "reading.rss-search",
-                        syncId,
-                        mapOf(
-                            "subscriptionSyncId" to syncId,
-                            "subscriptionTitle" to it.subscriptionTitle,
-                            "subscriptionQuery" to it.subscriptionQuery,
-                            "subscriptionPage" to it.subscriptionPage.toString(),
-                            "threadId" to it.threadId.toString(),
-                            "threadTitle" to it.threadTitle,
-                            "threadImagePageIndex" to it.threadImagePageIndex.toString(),
-                            "threadImageTotalPages" to it.threadImageTotalPages.toString(),
-                            "firstVisibleItemIndex" to it.firstVisibleItemIndex?.toString(),
-                            "firstVisibleItemOffset" to it.firstVisibleItemOffset?.toString(),
-                            "lastVisitTime" to it.lastVisitTime.toString(),
-                            "coverUrl" to it.coverUrl,
-                        ),
-                    ),
-                )
-            }
-            snapshot.readingState.rssCatalogHistory.forEach {
-                val syncId = rssSubscriptionSyncIds[it.subscriptionId] ?: run {
-                    skippedOrphanRssHistoryCount++
-                    return@forEach
-                }
-                add(
-                    put(
-                        "reading.rss-catalog",
-                        syncId,
-                        mapOf(
-                            "subscriptionSyncId" to syncId,
-                            "subscriptionTitle" to it.subscriptionTitle,
-                            "subscriptionQuery" to it.subscriptionQuery,
-                            "subscriptionPage" to it.subscriptionPage.toString(),
-                            "threadId" to it.threadId.toString(),
-                            "threadTitle" to it.threadTitle,
-                            "threadPage" to it.threadPage.toString(),
-                            "postId" to it.postId.toString(),
-                            "postTitle" to it.postTitle,
-                            "authorId" to it.authorId?.toString(),
-                            "anchorPostId" to it.anchorPostId.toString(),
-                            "anchorPostRatio" to it.anchorPostRatio?.toString(),
-                            "anchorBlockId" to it.anchorBlockId,
-                            "anchorBlockType" to it.anchorBlockType,
-                            "anchorBlockRatio" to it.anchorBlockRatio?.toString(),
-                            "viewportHeight" to it.viewportHeight?.toString(),
-                            "firstVisibleItemIndex" to it.firstVisibleItemIndex?.toString(),
-                            "firstVisibleItemOffset" to it.firstVisibleItemOffset?.toString(),
-                            "lastVisitTime" to it.lastVisitTime.toString(),
-                            "coverUrl" to it.coverUrl,
-                        ),
-                    ),
-                )
-            }
+            addAll(readingHistory.drafts)
             snapshot.readingState.chapterState.forEach { chapter ->
                 val type = TargetType.entries.firstOrNull { it.name == chapter.targetType } ?: return@forEach
                 val parent = if (type == TargetType.RssSearchThread) {
@@ -321,6 +164,175 @@ internal class BackupSnapshotMigrationPlanner {
                         mapOf(
                             "categorySyncId" to it.categorySyncId,
                             "enabled" to it.enabled.toString(),
+                        ),
+                    ),
+                )
+            }
+        }
+        return BackupSnapshotMigrationPlan(drafts, readingHistory.skippedOrphanRssHistoryCount)
+    }
+
+    fun planReadingHistory(
+        readingState: BackupReadingState,
+        rssSubscriptionSyncIds: Map<Long, String>,
+    ): BackupSnapshotMigrationPlan {
+        var skippedOrphanRssHistoryCount = 0
+        val drafts = buildList {
+            readingState.threadHistory.forEach {
+                add(
+                    put(
+                        "reading.thread",
+                        "${it.threadId}|${it.threadType}|${it.authorId}|${it.historyOrigin}",
+                        mapOf(
+                            "threadId" to it.threadId.toString(),
+                            "threadType" to it.threadType,
+                            "authorId" to it.authorId.toString(),
+                            "historyOrigin" to it.historyOrigin,
+                            "threadName" to it.threadName,
+                            "threadCover" to appSyncThreadCoverOrNull(it.threadCover),
+                            "forumName" to it.forumName,
+                            "forumId" to it.forumId?.toString(),
+                            "page" to it.page.toString(),
+                            "postId" to it.postId.toString(),
+                            "postTitle" to it.postTitle,
+                            "anchorPostId" to it.anchorPostId.toString(),
+                            "anchorPostRatio" to it.anchorPostRatio?.toString(),
+                            "anchorBlockId" to it.anchorBlockId,
+                            "anchorBlockType" to it.anchorBlockType,
+                            "anchorBlockRatio" to it.anchorBlockRatio?.toString(),
+                            "globalScrollY" to it.globalScrollY?.toString(),
+                            "viewportHeight" to it.viewportHeight?.toString(),
+                            "firstVisibleItemIndex" to it.firstVisibleItemIndex?.toString(),
+                            "firstVisibleItemOffset" to it.firstVisibleItemOffset?.toString(),
+                            "lastVisitTime" to it.lastVisitTime.toString(),
+                            "lastUpdatedTime" to it.lastUpdatedTime?.toString(),
+                        ).withReaderAnchorFields(it.floorAuthor, it.imageSource, it.imageOccurrence),
+                    ),
+                )
+            }
+            readingState.imageHistory.forEach {
+                add(
+                    put(
+                        "reading.image",
+                        it.postId.toString(),
+                        mapOf(
+                            "postId" to it.postId.toString(),
+                            "threadId" to it.threadId.toString(),
+                            "pageIndex" to it.pageIndex.toString(),
+                            "totalPages" to it.totalPages.toString(),
+                            "firstVisibleItemIndex" to it.firstVisibleItemIndex?.toString(),
+                            "firstVisibleItemOffset" to it.firstVisibleItemOffset?.toString(),
+                            "lastVisitTime" to it.lastVisitTime.toString(),
+                        ).withReaderAnchorFields(it.floorPid, it.sourceId, it.imageOccurrence, it.forumPage, it.scopeAuthor),
+                    ),
+                )
+            }
+            readingState.tagMangaHistory.forEach {
+                add(
+                    put(
+                        "reading.tag-manga",
+                        it.tagId.toString(),
+                        mapOf(
+                            "tagId" to it.tagId.toString(),
+                            "tagName" to it.tagName,
+                            "tagPage" to it.tagPage.toString(),
+                            "threadId" to it.threadId.toString(),
+                            "threadTitle" to it.threadTitle,
+                            "threadImagePageIndex" to it.threadImagePageIndex.toString(),
+                            "threadImageTotalPages" to it.threadImageTotalPages.toString(),
+                            "firstVisibleItemIndex" to it.firstVisibleItemIndex?.toString(),
+                            "firstVisibleItemOffset" to it.firstVisibleItemOffset?.toString(),
+                            "lastVisitTime" to it.lastVisitTime.toString(),
+                            "coverUrl" to it.coverUrl,
+                        ),
+                    ),
+                )
+            }
+            readingState.tagCatalogHistory.forEach {
+                add(
+                    put(
+                        "reading.tag-catalog",
+                        it.tagId.toString(),
+                        mapOf(
+                            "tagId" to it.tagId.toString(),
+                            "tagName" to it.tagName,
+                            "tagPage" to it.tagPage.toString(),
+                            "threadId" to it.threadId.toString(),
+                            "threadTitle" to it.threadTitle,
+                            "threadPage" to it.threadPage.toString(),
+                            "postId" to it.postId.toString(),
+                            "postTitle" to it.postTitle,
+                            "authorId" to it.authorId?.toString(),
+                            "anchorPostId" to it.anchorPostId.toString(),
+                            "anchorPostRatio" to it.anchorPostRatio?.toString(),
+                            "anchorBlockId" to it.anchorBlockId,
+                            "anchorBlockType" to it.anchorBlockType,
+                            "anchorBlockRatio" to it.anchorBlockRatio?.toString(),
+                            "viewportHeight" to it.viewportHeight?.toString(),
+                            "firstVisibleItemIndex" to it.firstVisibleItemIndex?.toString(),
+                            "firstVisibleItemOffset" to it.firstVisibleItemOffset?.toString(),
+                            "lastVisitTime" to it.lastVisitTime.toString(),
+                            "coverUrl" to it.coverUrl,
+                        ),
+                    ),
+                )
+            }
+            readingState.rssSearchHistory.forEach {
+                val syncId = rssSubscriptionSyncIds[it.subscriptionId] ?: run {
+                    skippedOrphanRssHistoryCount++
+                    return@forEach
+                }
+                add(
+                    put(
+                        "reading.rss-search",
+                        syncId,
+                        mapOf(
+                            "subscriptionSyncId" to syncId,
+                            "subscriptionTitle" to it.subscriptionTitle,
+                            "subscriptionQuery" to it.subscriptionQuery,
+                            "subscriptionPage" to it.subscriptionPage.toString(),
+                            "threadId" to it.threadId.toString(),
+                            "threadTitle" to it.threadTitle,
+                            "threadImagePageIndex" to it.threadImagePageIndex.toString(),
+                            "threadImageTotalPages" to it.threadImageTotalPages.toString(),
+                            "firstVisibleItemIndex" to it.firstVisibleItemIndex?.toString(),
+                            "firstVisibleItemOffset" to it.firstVisibleItemOffset?.toString(),
+                            "lastVisitTime" to it.lastVisitTime.toString(),
+                            "coverUrl" to it.coverUrl,
+                        ),
+                    ),
+                )
+            }
+            readingState.rssCatalogHistory.forEach {
+                val syncId = rssSubscriptionSyncIds[it.subscriptionId] ?: run {
+                    skippedOrphanRssHistoryCount++
+                    return@forEach
+                }
+                add(
+                    put(
+                        "reading.rss-catalog",
+                        syncId,
+                        mapOf(
+                            "subscriptionSyncId" to syncId,
+                            "subscriptionTitle" to it.subscriptionTitle,
+                            "subscriptionQuery" to it.subscriptionQuery,
+                            "subscriptionPage" to it.subscriptionPage.toString(),
+                            "threadId" to it.threadId.toString(),
+                            "threadTitle" to it.threadTitle,
+                            "threadPage" to it.threadPage.toString(),
+                            "postId" to it.postId.toString(),
+                            "postTitle" to it.postTitle,
+                            "authorId" to it.authorId?.toString(),
+                            "anchorPostId" to it.anchorPostId.toString(),
+                            "anchorPostRatio" to it.anchorPostRatio?.toString(),
+                            "anchorBlockId" to it.anchorBlockId,
+                            "anchorBlockType" to it.anchorBlockType,
+                            "anchorBlockRatio" to it.anchorBlockRatio?.toString(),
+                            "viewportHeight" to it.viewportHeight?.toString(),
+                            "firstVisibleItemIndex" to it.firstVisibleItemIndex?.toString(),
+                            "firstVisibleItemOffset" to it.firstVisibleItemOffset?.toString(),
+                            "lastVisitTime" to it.lastVisitTime.toString(),
+                            "coverUrl" to it.coverUrl,
                         ),
                     ),
                 )

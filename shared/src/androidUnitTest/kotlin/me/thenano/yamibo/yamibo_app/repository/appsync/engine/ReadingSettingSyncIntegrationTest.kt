@@ -20,7 +20,9 @@ import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteItem
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteItemCategory
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteItemCollection
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavorites
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupImageReadingHistory
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupReadingTimeStat
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupRssSearchReadingHistory
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupRssSearchSubscription
 import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType.RssSearchThread
 import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
@@ -377,13 +379,22 @@ class ReadingSettingSyncIntegrationTest {
                 val subscription = BackupRssSearchSubscription(
                     50, rssSearchSubscriptionSyncId("restored", null), "Restored", "restored", null, null, true, 1, 2,
                 )
+                val unrelatedId = first.db.rssSearchSubscriptionQueries.lastInsertedId().executeAsOne()
+                val validHistory = BackupRssSearchReadingHistory(
+                    50, "Restored", "restored", 1, 123, "Story", 4, 8, 4, 0, 5, null,
+                )
                 val file = YamiboBackupFile(appVersionCode = 1, createdAt = 1,
                     favorites = BackupFavorites(rssSubscriptions = listOf(subscription)),
-                    readingState = BackupReadingState(chapterState = listOf(
-                        BackupChapterState(RssSearchThread.name, 50, 123, "Chapter", false, 55, 4, 8, 5),
-                    )),
+                    readingState = BackupReadingState(
+                        rssSearchHistory = listOf(validHistory, validHistory.copy(subscriptionId = unrelatedId)),
+                        chapterState = listOf(
+                            BackupChapterState(RssSearchThread.name, 50, 123, "Chapter", false, 55, 4, 8, 5),
+                        ),
+                    ),
                 )
-                first.backup(file).restoreBackup("fixture", BackupRepository.RestoreMode.Merge).getOrThrow()
+                val restored = first.backup(file).restoreBackup("fixture", BackupRepository.RestoreMode.Merge).getOrThrow()
+                assertEquals(1, restored.skippedRecords)
+                assertNull(first.db.rssSearchReadingHistoryQueries.getBySubscriptionId(unrelatedId).executeAsOneOrNull())
                 first.sync()
                 second.sync()
                 val firstSubscription = first.db.rssSearchSubscriptionQueries.getAll().executeAsList()
@@ -392,6 +403,8 @@ class ReadingSettingSyncIntegrationTest {
                 assertEquals("Restored", secondSubscription.title)
                 assertTrue(firstSubscription.id != secondSubscription.id)
                 assertEquals(55, second.chapters.getEntry(RssSearchThread, secondSubscription.id, 123)?.progressPercent)
+                assertEquals(4L, second.db.rssSearchReadingHistoryQueries
+                    .getBySubscriptionId(secondSubscription.id).executeAsOne().threadImagePageIndex)
 
                 first.backup(file.copy(favorites = BackupFavorites(), readingState = BackupReadingState()))
                     .restoreBackup("fixture", BackupRepository.RestoreMode.Overwrite).getOrThrow()
@@ -488,6 +501,37 @@ class ReadingSettingSyncIntegrationTest {
             }
         } finally {
             Files.deleteIfExists(file)
+        }
+    }
+
+    @Test
+    fun restoredImageHistoryAndItsAnchorsSyncAndCanBeRemovedByOverwrite() = runBlocking {
+        val remote = MemoryJournalRemote()
+        val binding = SyncAccountBinding("test-account")
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { firstDriver ->
+            JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { secondDriver ->
+                val first = Device(firstDriver, binding, remote, "first")
+                val second = Device(secondDriver, binding, remote, "second")
+                val empty = YamiboBackupFile(appVersionCode = 1, createdAt = 1)
+                val backup = empty.copy(readingState = BackupReadingState(imageHistory = listOf(
+                    BackupImageReadingHistory(41, 42, 3, 8, 3, 0, 10, floorPid = 43,
+                        sourceId = "image-3", imageOccurrence = 1, forumPage = 2, scopeAuthor = 23),
+                )))
+
+                first.backup(backup).restoreBackup("fixture", BackupRepository.RestoreMode.Merge).getOrThrow()
+                first.sync()
+                second.sync()
+                val restored = second.db.imageReadingHistoryQueries.getAllWithAnchors().executeAsList().single()
+                assertEquals(3L, restored.pageIndex)
+                assertEquals(43L, restored.floorPid)
+                assertEquals("image-3", restored.sourceId)
+                assertEquals(23L, restored.scopeAuthor)
+
+                first.backup(empty).restoreBackup("fixture", BackupRepository.RestoreMode.Overwrite).getOrThrow()
+                first.sync()
+                second.sync()
+                assertTrue(second.db.imageReadingHistoryQueries.getAllWithAnchors().executeAsList().isEmpty())
+            }
         }
     }
 

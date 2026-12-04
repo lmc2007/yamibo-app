@@ -29,6 +29,7 @@ import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
 import me.thenano.yamibo.yamibo_app.repository.rss.RSS_SUBSCRIPTION_DOMAIN
 import me.thenano.yamibo.yamibo_app.repository.rss.toSyncDraft
 import me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncBulkDeletePolicy
+import me.thenano.yamibo.yamibo_app.repository.appsync.engine.BackupSnapshotMigrationPlanner
 import me.thenano.yamibo.yamibo_app.repository.appsync.engine.toSyncDraft
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncDomainId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncEntityId
@@ -214,130 +215,7 @@ class BackupRepositoryImpl(
             settings = settings + comicProgress,
             notes = snapshotNotes(),
             bookmarks = snapshotBookmarks(),
-            readingState = BackupReadingState(
-                threadHistory = readingQueries.getAllWithAnchors().executeAsList().map {
-                    BackupThreadReadingHistory(
-                        threadId = it.threadId,
-                        threadType = it.threadType,
-                        threadName = it.threadName,
-                        threadCover = it.threadCover,
-                        forumName = it.forumName,
-                        forumId = it.forumId,
-                        authorId = it.authorId,
-                        page = it.page,
-                        postId = it.postId,
-                        postTitle = it.postTitle,
-                        anchorPostId = it.anchorPostId,
-                        anchorPostRatio = it.anchorPostRatio,
-                        anchorBlockId = it.anchorBlockId,
-                        anchorBlockType = it.anchorBlockType,
-                        anchorBlockRatio = it.anchorBlockRatio,
-                        globalScrollY = it.globalScrollY,
-                        viewportHeight = it.viewportHeight,
-                        firstVisibleItemIndex = it.firstVisibleItemIndex,
-                        firstVisibleItemOffset = it.firstVisibleItemOffset,
-                        historyOrigin = it.historyOrigin,
-                        lastVisitTime = it.lastVisitTime,
-                        lastUpdatedTime = it.lastUpdatedTime,
-                        floorAuthor = it.floorAuthor,
-                        imageSource = it.imageSource,
-                        imageOccurrence = it.occurrence,
-                    )
-                },
-                imageHistory = imageHistoryQueries.getAllWithAnchors().executeAsList().map {
-                    BackupImageReadingHistory(
-                        postId = it.postId,
-                        threadId = it.threadId,
-                        pageIndex = it.pageIndex,
-                        totalPages = it.totalPages,
-                        firstVisibleItemIndex = it.firstVisibleItemIndex,
-                        firstVisibleItemOffset = it.firstVisibleItemOffset,
-                        lastVisitTime = it.lastVisitTime,
-                        floorPid = it.floorPid,
-                        sourceId = it.sourceId,
-                        imageOccurrence = it.occurrence,
-                        forumPage = it.forumPage,
-                        scopeAuthor = it.scopeAuthor,
-                    )
-                },
-                tagMangaHistory = tagHistoryQueries.getAll().executeAsList().map {
-                    BackupTagMangaReadingHistory(
-                        tagId = it.tagId,
-                        tagName = it.tagName,
-                        tagPage = it.tagPage,
-                        threadId = it.threadId,
-                        threadTitle = it.threadTitle,
-                        threadImagePageIndex = it.threadImagePageIndex,
-                        threadImageTotalPages = it.threadImageTotalPages,
-                        firstVisibleItemIndex = it.firstVisibleItemIndex,
-                        firstVisibleItemOffset = it.firstVisibleItemOffset,
-                        lastVisitTime = it.lastVisitTime,
-                        coverUrl = it.coverUrl,
-                    )
-                },
-                tagCatalogHistory = tagCatalogHistoryQueries.getAll().executeAsList().map {
-                    BackupTagCatalogReadingHistory(
-                        tagId = it.tagId,
-                        tagName = it.tagName,
-                        tagPage = it.tagPage,
-                        threadId = it.threadId,
-                        threadTitle = it.threadTitle,
-                        threadPage = it.threadPage,
-                        postId = it.postId,
-                        postTitle = it.postTitle,
-                        authorId = it.authorId,
-                        anchorPostId = it.anchorPostId,
-                        anchorPostRatio = it.anchorPostRatio,
-                        anchorBlockId = it.anchorBlockId,
-                        anchorBlockType = it.anchorBlockType,
-                        anchorBlockRatio = it.anchorBlockRatio,
-                        viewportHeight = it.viewportHeight,
-                        firstVisibleItemIndex = it.firstVisibleItemIndex,
-                        firstVisibleItemOffset = it.firstVisibleItemOffset,
-                        lastVisitTime = it.lastVisitTime,
-                        coverUrl = it.coverUrl,
-                    )
-                },
-                rssSearchHistory = rssSearchHistoryQueries.getAll().executeAsList().map {
-                    BackupRssSearchReadingHistory(
-                        subscriptionId = it.subscriptionId,
-                        subscriptionTitle = it.subscriptionTitle,
-                        subscriptionQuery = it.subscriptionQuery,
-                        subscriptionPage = it.subscriptionPage,
-                        threadId = it.threadId,
-                        threadTitle = it.threadTitle,
-                        threadImagePageIndex = it.threadImagePageIndex,
-                        threadImageTotalPages = it.threadImageTotalPages,
-                        firstVisibleItemIndex = it.firstVisibleItemIndex,
-                        firstVisibleItemOffset = it.firstVisibleItemOffset,
-                        lastVisitTime = it.lastVisitTime,
-                        coverUrl = it.coverUrl,
-                    )
-                },
-                rssCatalogHistory = rssCatalogHistoryQueries.getAll().executeAsList().map {
-                    BackupRssCatalogReadingHistory(
-                        subscriptionId = it.subscriptionId,
-                        subscriptionTitle = it.subscriptionTitle,
-                        subscriptionQuery = it.subscriptionQuery,
-                        subscriptionPage = it.subscriptionPage,
-                        threadId = it.threadId,
-                        threadTitle = it.threadTitle,
-                        threadPage = it.threadPage,
-                        postId = it.postId,
-                        postTitle = it.postTitle,
-                        authorId = it.authorId,
-                        anchorPostId = it.anchorPostId,
-                        anchorPostRatio = it.anchorPostRatio,
-                        anchorBlockId = it.anchorBlockId,
-                        anchorBlockType = it.anchorBlockType,
-                        anchorBlockRatio = it.anchorBlockRatio,
-                        viewportHeight = it.viewportHeight,
-                        firstVisibleItemIndex = it.firstVisibleItemIndex,
-                        firstVisibleItemOffset = it.firstVisibleItemOffset,
-                        lastVisitTime = it.lastVisitTime,
-                        coverUrl = it.coverUrl,
-                    )
-                },
+            readingState = snapshotReadingHistory().copy(
                 chapterState = chapterStateQueries.getAllForSnapshot().executeAsList().map {
                     BackupChapterState(
                         targetType = it.targetType,
@@ -358,6 +236,132 @@ class BackupRepositoryImpl(
         )
     }
 
+    private fun snapshotReadingHistory() = BackupReadingState(
+        threadHistory = readingQueries.getAllWithAnchors().executeAsList().map {
+            BackupThreadReadingHistory(
+                threadId = it.threadId,
+                threadType = it.threadType,
+                threadName = it.threadName,
+                threadCover = it.threadCover,
+                forumName = it.forumName,
+                forumId = it.forumId,
+                authorId = it.authorId,
+                page = it.page,
+                postId = it.postId,
+                postTitle = it.postTitle,
+                anchorPostId = it.anchorPostId,
+                anchorPostRatio = it.anchorPostRatio,
+                anchorBlockId = it.anchorBlockId,
+                anchorBlockType = it.anchorBlockType,
+                anchorBlockRatio = it.anchorBlockRatio,
+                globalScrollY = it.globalScrollY,
+                viewportHeight = it.viewportHeight,
+                firstVisibleItemIndex = it.firstVisibleItemIndex,
+                firstVisibleItemOffset = it.firstVisibleItemOffset,
+                historyOrigin = it.historyOrigin,
+                lastVisitTime = it.lastVisitTime,
+                lastUpdatedTime = it.lastUpdatedTime,
+                floorAuthor = it.floorAuthor,
+                imageSource = it.imageSource,
+                imageOccurrence = it.occurrence,
+            )
+        },
+        imageHistory = imageHistoryQueries.getAllWithAnchors().executeAsList().map {
+            BackupImageReadingHistory(
+                postId = it.postId,
+                threadId = it.threadId,
+                pageIndex = it.pageIndex,
+                totalPages = it.totalPages,
+                firstVisibleItemIndex = it.firstVisibleItemIndex,
+                firstVisibleItemOffset = it.firstVisibleItemOffset,
+                lastVisitTime = it.lastVisitTime,
+                floorPid = it.floorPid,
+                sourceId = it.sourceId,
+                imageOccurrence = it.occurrence,
+                forumPage = it.forumPage,
+                scopeAuthor = it.scopeAuthor,
+            )
+        },
+        tagMangaHistory = tagHistoryQueries.getAll().executeAsList().map {
+            BackupTagMangaReadingHistory(
+                tagId = it.tagId,
+                tagName = it.tagName,
+                tagPage = it.tagPage,
+                threadId = it.threadId,
+                threadTitle = it.threadTitle,
+                threadImagePageIndex = it.threadImagePageIndex,
+                threadImageTotalPages = it.threadImageTotalPages,
+                firstVisibleItemIndex = it.firstVisibleItemIndex,
+                firstVisibleItemOffset = it.firstVisibleItemOffset,
+                lastVisitTime = it.lastVisitTime,
+                coverUrl = it.coverUrl,
+            )
+        },
+        tagCatalogHistory = tagCatalogHistoryQueries.getAll().executeAsList().map {
+            BackupTagCatalogReadingHistory(
+                tagId = it.tagId,
+                tagName = it.tagName,
+                tagPage = it.tagPage,
+                threadId = it.threadId,
+                threadTitle = it.threadTitle,
+                threadPage = it.threadPage,
+                postId = it.postId,
+                postTitle = it.postTitle,
+                authorId = it.authorId,
+                anchorPostId = it.anchorPostId,
+                anchorPostRatio = it.anchorPostRatio,
+                anchorBlockId = it.anchorBlockId,
+                anchorBlockType = it.anchorBlockType,
+                anchorBlockRatio = it.anchorBlockRatio,
+                viewportHeight = it.viewportHeight,
+                firstVisibleItemIndex = it.firstVisibleItemIndex,
+                firstVisibleItemOffset = it.firstVisibleItemOffset,
+                lastVisitTime = it.lastVisitTime,
+                coverUrl = it.coverUrl,
+            )
+        },
+        rssSearchHistory = rssSearchHistoryQueries.getAll().executeAsList().map {
+            BackupRssSearchReadingHistory(
+                subscriptionId = it.subscriptionId,
+                subscriptionTitle = it.subscriptionTitle,
+                subscriptionQuery = it.subscriptionQuery,
+                subscriptionPage = it.subscriptionPage,
+                threadId = it.threadId,
+                threadTitle = it.threadTitle,
+                threadImagePageIndex = it.threadImagePageIndex,
+                threadImageTotalPages = it.threadImageTotalPages,
+                firstVisibleItemIndex = it.firstVisibleItemIndex,
+                firstVisibleItemOffset = it.firstVisibleItemOffset,
+                lastVisitTime = it.lastVisitTime,
+                coverUrl = it.coverUrl,
+            )
+        },
+        rssCatalogHistory = rssCatalogHistoryQueries.getAll().executeAsList().map {
+            BackupRssCatalogReadingHistory(
+                subscriptionId = it.subscriptionId,
+                subscriptionTitle = it.subscriptionTitle,
+                subscriptionQuery = it.subscriptionQuery,
+                subscriptionPage = it.subscriptionPage,
+                threadId = it.threadId,
+                threadTitle = it.threadTitle,
+                threadPage = it.threadPage,
+                postId = it.postId,
+                postTitle = it.postTitle,
+                authorId = it.authorId,
+                anchorPostId = it.anchorPostId,
+                anchorPostRatio = it.anchorPostRatio,
+                anchorBlockId = it.anchorBlockId,
+                anchorBlockType = it.anchorBlockType,
+                anchorBlockRatio = it.anchorBlockRatio,
+                viewportHeight = it.viewportHeight,
+                firstVisibleItemIndex = it.firstVisibleItemIndex,
+                firstVisibleItemOffset = it.firstVisibleItemOffset,
+                lastVisitTime = it.lastVisitTime,
+                coverUrl = it.coverUrl,
+            )
+        },
+    )
+
     private fun snapshotNotes() = noteQueries.getAll().executeAsList().map {
         BackupDetailNote(it.targetType, it.targetId, it.authorId, it.content, it.createdAt, it.updatedAt)
     }
@@ -375,7 +379,9 @@ class BackupRepositoryImpl(
 
     private fun snapshotReadingRecords(): Map<Pair<SyncDomainId, SyncEntityId>, LocalSyncOperationDraft> =
         (snapshotNotes().map { it.toSyncDraft() } + snapshotBookmarks().map { it.toSyncDraft() } +
-            snapshotReadingTimes().map { it.toSyncDraft() }).associateBy { it.domainId to it.entityId }
+            snapshotReadingTimes().map { it.toSyncDraft() } + BackupSnapshotMigrationPlanner().planReadingHistory(
+                snapshotReadingHistory(), rssChapterParentsByLocalId(),
+            ).drafts).associateBy { it.domainId to it.entityId }
 
     private fun recordRestoredReadingRecords(
         recorder: AppSyncMutationRecorder,
@@ -394,7 +400,7 @@ class BackupRepositoryImpl(
                     entityId = entity,
                     kind = SyncOperationKind.Delete,
                     fields = emptyMap(),
-                    entityGeneration = recorder.currentGeneration(domain.value, entity.value),
+                    entityGeneration = recorder.currentGeneration(domain.value, entity.value, recreate = false),
                 )
             }
             recorder.recordAuthorizedDeleteBatch(removals, "backup:overwrite-reading-records") {}
@@ -632,6 +638,7 @@ class BackupRepositoryImpl(
         val collectionIdMap = mutableMapOf<Long, Long>()
         val itemIdMap = mutableMapOf<Long, Long>()
         val rssSubscriptionIdMap = mutableMapOf<Long, Long>()
+        var skippedRssHistory = 0
 
         try {
             db.transaction {
@@ -976,7 +983,10 @@ class BackupRepositoryImpl(
             }
 
             backup.readingState.rssSearchHistory.forEach history@{
-                val subscriptionId = rssSubscriptionIdMap[it.subscriptionId] ?: it.subscriptionId
+                val subscriptionId = rssSubscriptionIdMap[it.subscriptionId] ?: run {
+                    skippedRssHistory++
+                    return@history
+                }
                 val existing = rssSearchHistoryQueries.getBySubscriptionId(subscriptionId)
                     .executeAsOneOrNull()
                 if (mode == BackupRepository.RestoreMode.Merge &&
@@ -1002,7 +1012,10 @@ class BackupRepositoryImpl(
             }
 
             backup.readingState.rssCatalogHistory.forEach history@{
-                val subscriptionId = rssSubscriptionIdMap[it.subscriptionId] ?: it.subscriptionId
+                val subscriptionId = rssSubscriptionIdMap[it.subscriptionId] ?: run {
+                    skippedRssHistory++
+                    return@history
+                }
                 val existing = rssCatalogHistoryQueries.getBySubscriptionId(subscriptionId)
                     .executeAsOneOrNull()
                 if (mode == BackupRepository.RestoreMode.Merge &&
@@ -1078,9 +1091,9 @@ class BackupRepositoryImpl(
                 backup.readingState.rssSearchHistory.size +
                 backup.readingState.rssCatalogHistory.size +
                 backup.readingState.chapterState.size +
-                backup.readingState.readingTimeStats.size,
+                backup.readingState.readingTimeStats.size - skippedRssHistory,
             updateRecords = backup.favoriteUpdates.events.size,
-            skippedRecords = plan.skippedCategoryFilters,
+            skippedRecords = plan.skippedCategoryFilters + skippedRssHistory,
         )
     }
 
