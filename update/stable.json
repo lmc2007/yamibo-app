@@ -1,8 +1,8 @@
 {
   "channel": "stable",
-  "versionName": "0.1.01",
-  "versionCode": 26,
+  "versionName": "0.1.2",
+  "versionCode": 27,
   "isReady": false,
-  "releaseNotes": "Complete RSS and Smart Comic sync coverage",
+  "releaseNotes": "Recover legacy AppSync operations on PanCloud",
   "assets": []
 }
