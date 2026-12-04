@@ -829,6 +829,35 @@ class ReadingSettingSyncIntegrationTest {
         }
     }
 
+    @Test
+    fun backupEnumeratesCommittedBoardModesAndKeepsUnknownModeNames() = runBlocking {
+        val binding = SyncAccountBinding("test-account")
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { driver ->
+            val device = Device(driver, binding, MemoryJournalRemote(), "board-modes")
+            val prefix = "appsettings.forumReadingMode."
+            val committed = "${prefix}42"
+            val legacy = "${prefix}43"
+            val deleted = "${prefix}44"
+            val future = "${prefix}45"
+
+            device.settings.putString(committed, "SmartComic")
+            device.rawSettings.remove(committed)
+            device.rawSettings.putString(legacy, "Novel")
+            device.settings.putString(deleted, "Novel")
+            device.settings.remove(deleted)
+            device.rawSettings.putString(deleted, "Novel")
+            device.settings.putString(future, "FutureReader")
+            device.rawSettings.remove(future)
+            device.settings.putString("appsettings.ForumReadingMode.46", "Novel")
+
+            assertEquals(setOf(committed, legacy, future), device.settings.keysWithPrefix(prefix))
+
+            val repository = device.backup(YamiboBackupFile(appVersionCode = 1, createdAt = 1))
+            val settings = repository.createAppSyncSnapshot(null).settings.associate { it.key to it.value }
+            assertEquals(mapOf(committed to "SmartComic", legacy to "Novel", future to "FutureReader"), settings)
+        }
+    }
+
     private class Device(
         driver: JdbcSqliteDriver,
         private val binding: SyncAccountBinding,
@@ -961,5 +990,6 @@ class ReadingSettingSyncIntegrationTest {
         override fun putBoolean(key: String, value: Boolean) { values[key] = value }
         override fun remove(key: String) { values.remove(key) }
         override fun hasKey(key: String) = key in values
+        override fun keysWithPrefix(prefix: String) = values.keys.filterTo(linkedSetOf()) { it.startsWith(prefix) }
     }
 }

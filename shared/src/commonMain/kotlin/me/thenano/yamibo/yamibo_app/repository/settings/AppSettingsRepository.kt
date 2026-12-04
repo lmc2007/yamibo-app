@@ -197,7 +197,8 @@ internal fun enumerateForumReadingModes(store: SettingsStore): Map<String, Strin
     store.keysWithPrefix(FORUM_READING_MODE_SETTING_PREFIX).mapNotNull { key ->
         val forumId = key.removePrefix(FORUM_READING_MODE_SETTING_PREFIX).toIntOrNull()
         val value = store.getString(key, "")
-        if (forumId != null && forumId > 0 && ForumReadingMode.entries.any { it.name == value }) {
+        // Export the persisted name so an older client can carry modes it cannot display.
+        if (forumId != null && forumId > 0 && value.isNotBlank()) {
             key to value
         } else {
             null

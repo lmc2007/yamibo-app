@@ -97,7 +97,14 @@ internal class OperationRecordingSettingsStore(
         return if (known == null) readLegacy() else readProjection(known.settingValue)
     }
 
-    override fun keysWithPrefix(prefix: String): Set<String> = delegate.keysWithPrefix(prefix)
+    override fun keysWithPrefix(prefix: String): Set<String> = buildSet {
+        addAll(delegate.keysWithPrefix(prefix))
+        db.appSyncOperationQueries.getKnownSyncSettingsWithPrefix(prefix).executeAsList().forEach { setting ->
+            if (!isAppSyncLocalOnlySetting(setting.settingKey)) {
+                if (setting.settingValue == null) remove(setting.settingKey) else add(setting.settingKey)
+            }
+        }
+    }
 
     private fun canonical(key: String): String? =
         db.appSyncOperationQueries.getSyncSettingValue(key).executeAsOneOrNull()?.settingValue

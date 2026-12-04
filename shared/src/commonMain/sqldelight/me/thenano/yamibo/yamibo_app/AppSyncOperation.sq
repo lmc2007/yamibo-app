@@ -690,6 +690,12 @@ FROM AppSyncKnownSettingKey known
 LEFT JOIN AppSyncSettingValue stored ON stored.settingKey = known.settingKey
 WHERE known.settingKey GLOB 'imagereadermodeoverride.*';
 
+getKnownSyncSettingsWithPrefix:
+SELECT known.settingKey, stored.value AS settingValue
+FROM AppSyncKnownSettingKey known
+LEFT JOIN AppSyncSettingValue stored ON stored.settingKey = known.settingKey
+WHERE known.settingKey >= :prefix AND instr(known.settingKey, :prefix) = 1;
+
 getKnownSyncSettingValue:
 SELECT known.settingKey, stored.value AS settingValue
 FROM AppSyncKnownSettingKey known
