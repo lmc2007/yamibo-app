@@ -975,10 +975,23 @@ class FavoriteStoreRepositoryImpl internal constructor(
             result = mutation()
             completed = true
             val after = captureSyncProjection()
-            projectionDiff(before, after)
+            projectionDiff(before, after, recorder)
         }
         check(completed) { "Favorite mutation did not complete" }
         return result as T
+    }
+
+    /** Call before changing favorite rows, and invoke the result inside the same restore transaction. */
+    internal fun captureBackupRestoreSync(overwrite: Boolean): () -> Unit {
+        val recorder = mutationRecorder ?: return {}
+        val before = captureSyncProjection()
+        return {
+            val after = captureSyncProjection()
+            val changes = projectionDiff(before, after, recorder)
+            val (deletions, updates) = changes.partition { it.kind == SyncOperationKind.Delete }
+            recorder.recordBatch(updates.filter { overwrite || it.kind != SyncOperationKind.RelationRemove }) {}
+            if (overwrite) recorder.recordAuthorizedDeleteBatch(deletions, "backup:overwrite-favorites") {}
+        }
     }
 
     private fun captureSyncProjection(): Map<ProjectedEntityKey, ProjectedEntity> {
@@ -1075,6 +1088,7 @@ class FavoriteStoreRepositoryImpl internal constructor(
     private fun projectionDiff(
         before: Map<ProjectedEntityKey, ProjectedEntity>,
         after: Map<ProjectedEntityKey, ProjectedEntity>,
+        recorder: AppSyncMutationRecorder,
     ): List<LocalSyncOperationDraft> {
         val keys = (before.keys + after.keys).sortedWith(
             compareBy<ProjectedEntityKey>({ FAVORITE_DOMAIN_ORDER[it.domain] ?: Int.MAX_VALUE }, { it.entityId }),
@@ -1082,7 +1096,7 @@ class FavoriteStoreRepositoryImpl internal constructor(
         return keys.mapNotNull { key ->
             val old = before[key]
             val new = after[key]
-            when {
+            val change = when {
                 old == null && new != null -> new.toDraft(
                     if (new.relation) SyncOperationKind.RelationAdd else SyncOperationKind.Put,
                 )
@@ -1096,7 +1110,15 @@ class FavoriteStoreRepositoryImpl internal constructor(
                     }
                 }
                 else -> null
-            }
+            } ?: return@mapNotNull null
+            val latest = recorder.currentGeneration(key.domain, key.entityId, recreate = false)
+            val generation = if (change.kind == SyncOperationKind.Put || change.kind == SyncOperationKind.Patch) {
+                recorder.currentGeneration(key.domain, key.entityId)
+            } else latest
+            val draft = if (change.kind == SyncOperationKind.Patch && generation > latest) {
+                after.getValue(key).toDraft(SyncOperationKind.Put)
+            } else change
+            draft.copy(entityGeneration = generation)
         }
     }
 

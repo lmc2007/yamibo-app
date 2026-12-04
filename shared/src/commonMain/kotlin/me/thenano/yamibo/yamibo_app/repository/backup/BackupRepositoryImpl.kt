@@ -13,6 +13,7 @@ import me.thenano.yamibo.yamibo_app.repository.chapterstate.encodeChapterSetting
 import me.thenano.yamibo.yamibo_app.repository.chapterstate.clearChapterProjection
 import me.thenano.yamibo.yamibo_app.repository.chapterstate.projectChapterSetting
 import me.thenano.yamibo.yamibo_app.repository.contentcover.contentCoverPreferenceSyncSnapshot
+import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteStoreRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.settings.core.*
 import me.thenano.yamibo.yamibo_app.repository.settings.enumerateForumReadingModes
 import me.thenano.yamibo.yamibo_app.repository.settings.imageReaderModeSyncSnapshot
@@ -642,6 +643,9 @@ class BackupRepositoryImpl(
                     emptySet()
                 }
                 val recorder = (settingsStore as? OperationRecordingSettingsStore)?.recorder
+                val recordRestoredFavorites = recorder?.let {
+                    FavoriteStoreRepositoryImpl(db, it).captureBackupRestoreSync(mode == BackupRepository.RestoreMode.Overwrite)
+                }
                 val readingRecordsBeforeRestore = recorder?.let { snapshotReadingRecords() }
                 val overwrittenSubscriptions = if (mode == BackupRepository.RestoreMode.Overwrite && recorder != null) {
                     rssChapterParentsByLocalId().values.toSet()
@@ -675,7 +679,7 @@ class BackupRepositoryImpl(
                         )
                     }
                 }
-                if (existing != null) {
+                if (existing != null && existing.syncId == null) {
                     categoryQueries.setSyncId(
                         category.syncId ?: SyncIdentityGenerator.stableEntityId().value,
                         existing.id,
@@ -707,7 +711,7 @@ class BackupRepositoryImpl(
                         )
                     }
                 }
-                if (existing != null) {
+                if (existing != null && existing.syncId == null) {
                     collectionQueries.setSyncId(
                         collection.syncId ?: SyncIdentityGenerator.stableEntityId().value,
                         targetId,
@@ -828,6 +832,7 @@ class BackupRepositoryImpl(
                 val collectionId = collectionIdMap[ref.collectionLocalId] ?: return@forEach
                 itemCollectionQueries.insertCrossRef(itemId, collectionId, ref.createdAt)
             }
+            recordRestoredFavorites?.invoke()
 
             backup.notes.forEach note@{
                 val existing = noteQueries.getByTarget(it.targetType, it.targetId, it.authorId)

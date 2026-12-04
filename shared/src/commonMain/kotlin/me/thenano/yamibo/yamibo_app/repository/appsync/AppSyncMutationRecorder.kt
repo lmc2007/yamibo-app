@@ -19,8 +19,8 @@ internal class AppSyncMutationRecorder(
     private val domainState: SqlDelightSyncDomainStateAdapter,
     private val nowMillis: () -> Long,
 ) {
-    fun currentGeneration(domain: String, entityId: String): Long {
-        return domainState.currentGeneration(SyncDomainId(domain), SyncEntityId(entityId))
+    fun currentGeneration(domain: String, entityId: String, recreate: Boolean = true): Long {
+        return domainState.currentGeneration(SyncDomainId(domain), SyncEntityId(entityId), recreate)
     }
 
     fun record(

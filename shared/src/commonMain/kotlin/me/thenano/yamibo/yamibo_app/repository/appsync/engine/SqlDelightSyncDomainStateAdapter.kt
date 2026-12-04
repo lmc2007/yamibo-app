@@ -43,12 +43,12 @@ internal class SqlDelightSyncDomainStateAdapter(
             ?.let { mapOf(it.key to it) }
             .orEmpty()
 
-    fun currentGeneration(domainId: SyncDomainId, entityId: SyncEntityId): Long {
+    fun currentGeneration(domainId: SyncDomainId, entityId: SyncEntityId, recreate: Boolean = true): Long {
         val latest = entityState(domainId, entityId)
             .values
             .maxByOrNull { it.key.generation }
             ?: return 1
-        return if (latest.tombstone != null || latest.relationPresent == false) {
+        return if (recreate && (latest.tombstone != null || latest.relationPresent == false)) {
             latest.key.generation + 1
         } else {
             latest.key.generation

@@ -14,6 +14,11 @@ import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupBookMark
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupChapterState
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupDetailNote
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteCategory
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteCollection
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteItem
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteItemCategory
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteItemCollection
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavorites
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupReadingTimeStat
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupRssSearchSubscription
@@ -43,6 +48,7 @@ import me.thenano.yamibo.yamibo_app.repository.contentcover.contentCoverPreferen
 import me.thenano.yamibo.yamibo_app.repository.contentcover.contentCoverPreferenceSyncSnapshot
 import me.thenano.yamibo.yamibo_app.repository.contentcover.migrateLegacyContentCoverSettings
 import me.thenano.yamibo.yamibo_app.repository.detailnote.DetailNoteRepositoryImpl
+import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteStoreRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.settings.ImageReaderModeSyncKeys
 import me.thenano.yamibo.yamibo_app.repository.settings.ReadingMode
 import me.thenano.yamibo.yamibo_app.repository.settings.SyncingImageReaderModeOverrideRepository
@@ -56,6 +62,66 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ReadingSettingSyncIntegrationTest {
+    @Test
+    fun restoreSyncsFavoriteGroupsAndTheirMembershipAfterAnOverwrite() = runBlocking {
+        val remote = MemoryJournalRemote()
+        val binding = SyncAccountBinding("test-account")
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { firstDriver ->
+            JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { secondDriver ->
+                val first = Device(firstDriver, binding, remote, "first")
+                val second = Device(secondDriver, binding, remote, "second")
+                val file = YamiboBackupFile(appVersionCode = 1, createdAt = 1, favorites = BackupFavorites(
+                    categories = listOf(BackupFavoriteCategory(10, "category-fixture", "Review", 0, 1, 1)),
+                    collections = listOf(BackupFavoriteCollection(20, "collection-fixture", 10, "Next", "default", 0, 1, 1)),
+                    items = listOf(BackupFavoriteItem(30, "ThreadNovel", 42, "Story", null, null, null, null, 0, 1, 1)),
+                    itemCategories = listOf(BackupFavoriteItemCategory(30, 10, 1)),
+                    itemCollections = listOf(BackupFavoriteItemCollection(30, 20, 1)),
+                ))
+                first.backup(file).restoreBackup("fixture", BackupRepository.RestoreMode.Merge).getOrThrow()
+                first.sync()
+                second.sync()
+
+                val category = second.db.localFavoriteCategoryQueries.getAll().executeAsList().single()
+                val collection = second.db.localFavoriteCollectionQueries.getAll().executeAsList().single()
+                val item = second.db.localFavoriteItemQueries.getAll().executeAsList().single()
+                assertEquals("category-fixture", category.syncId)
+                assertEquals("collection-fixture", collection.syncId)
+                assertEquals(category.id, collection.categoryId)
+                assertEquals(item.id, second.db.localFavoriteItemCategoryCrossRefQueries.getAll().executeAsList().single().itemId)
+                assertEquals(collection.id, second.db.localFavoriteItemCollectionCrossRefQueries.getAll().executeAsList().single().collectionId)
+
+                val withoutMembership = file.copy(favorites = file.favorites.copy(itemCategories = emptyList(), itemCollections = emptyList()))
+                first.backup(withoutMembership).restoreBackup("fixture", BackupRepository.RestoreMode.Overwrite).getOrThrow()
+                first.sync()
+                second.sync()
+                assertTrue(second.db.localFavoriteItemCategoryCrossRefQueries.getAll().executeAsList().isEmpty())
+                assertTrue(second.db.localFavoriteItemCollectionCrossRefQueries.getAll().executeAsList().isEmpty())
+                assertEquals("Story", second.db.localFavoriteItemQueries.getAll().executeAsList().single().title)
+
+                first.backup(file).restoreBackup("fixture", BackupRepository.RestoreMode.Merge).getOrThrow()
+                first.sync()
+                second.sync()
+                assertEquals(1, second.db.localFavoriteItemCategoryCrossRefQueries.getAll().executeAsList().size)
+                assertEquals(1, second.db.localFavoriteItemCollectionCrossRefQueries.getAll().executeAsList().size)
+
+                val empty = file.copy(favorites = BackupFavorites())
+                first.backup(empty).restoreBackup("fixture", BackupRepository.RestoreMode.Overwrite).getOrThrow()
+                first.sync()
+                second.sync()
+                assertTrue(second.favorites.getCategories().isEmpty())
+
+                first.backup(file).restoreBackup("fixture", BackupRepository.RestoreMode.Merge).getOrThrow()
+                first.sync()
+                second.sync()
+                val restoredCategory = first.favorites.getCategories().single()
+                first.favorites.updateCategory(restoredCategory.id, "Renamed after restore")
+                first.sync()
+                second.sync()
+                assertEquals("Renamed after restore", second.favorites.getCategories().single().name)
+            }
+        }
+    }
+
     @Test
     fun overwriteRestoresAnnotationsAndReadingTimeOnAnotherDevice() = runBlocking {
         val remote = MemoryJournalRemote()
@@ -444,6 +510,7 @@ class ReadingSettingSyncIntegrationTest {
         val covers = ContentCoverRepositoryImpl(db, settings)
         val chapters = ChapterStateRepositoryImpl(db, recorder)
         val notes = DetailNoteRepositoryImpl(db, recorder)
+        val favorites = FavoriteStoreRepositoryImpl(db, recorder)
         private val engine = OperationSyncEngine(store, remote, state, nowMillis = { 100L }, ownerId = { name })
 
         fun pendingOperations() = store.pendingOperations()
