@@ -1,8 +1,8 @@
 {
   "channel": "stable",
-  "versionName": "0.1.2",
-  "versionCode": 27,
+  "versionName": "0.1.3",
+  "versionCode": 28,
   "isReady": false,
-  "releaseNotes": "Recover legacy AppSync operations on PanCloud",
+  "releaseNotes": "Validate legacy sync envelope fingerprints against stored payloads",
   "assets": []
 }
