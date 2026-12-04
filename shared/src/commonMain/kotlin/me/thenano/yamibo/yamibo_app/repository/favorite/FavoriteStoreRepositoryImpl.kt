@@ -37,8 +37,7 @@ class FavoriteStoreRepositoryImpl internal constructor(
     private val db: Database,
     private val mutationRecorder: AppSyncMutationRecorder? = null,
 ) : FavoriteStoreRepository {
-    private val favoriteItemRevisionState = MutableStateFlow(0L)
-    override val favoriteItemRevision: StateFlow<Long> = favoriteItemRevisionState.asStateFlow()
+    override val favoriteItemRevision: StateFlow<Long> = FavoriteStoreRevision.changes
     private val categoryQueries = db.localFavoriteCategoryQueries
     private val collectionQueries = db.localFavoriteCollectionQueries
     private val itemQueries = db.localFavoriteItemQueries
@@ -646,7 +645,7 @@ class FavoriteStoreRepositoryImpl internal constructor(
     }
 
     private fun notifyFavoriteItemsChanged() {
-        favoriteItemRevisionState.update { it + 1L }
+        FavoriteStoreRevision.notifyChanged()
     }
 
     private fun addThreadFavorite(
@@ -982,8 +981,8 @@ class FavoriteStoreRepositoryImpl internal constructor(
     }
 
     /** Call before changing favorite rows, and invoke the result inside the same restore transaction. */
-    internal fun captureBackupRestoreSync(overwrite: Boolean): () -> Unit {
-        val recorder = mutationRecorder ?: return {}
+    internal fun captureBackupRestoreSync(overwrite: Boolean): () -> Boolean {
+        val recorder = mutationRecorder ?: return { false }
         val before = captureSyncProjection()
         return {
             val after = captureSyncProjection()
@@ -991,6 +990,7 @@ class FavoriteStoreRepositoryImpl internal constructor(
             val (deletions, updates) = changes.partition { it.kind == SyncOperationKind.Delete }
             recorder.recordBatch(updates.filter { overwrite || it.kind != SyncOperationKind.RelationRemove }) {}
             if (overwrite) recorder.recordAuthorizedDeleteBatch(deletions, "backup:overwrite-favorites") {}
+            changes.isNotEmpty()
         }
     }
 
@@ -1209,5 +1209,15 @@ class FavoriteStoreRepositoryImpl internal constructor(
             "favorite.item-category" to 40,
             "favorite.item-collection" to 50,
         )
+    }
+}
+
+/** Foreground and background repositories may use different connections to the same database. */
+internal object FavoriteStoreRevision {
+    private val revision = MutableStateFlow(0L)
+    val changes = revision.asStateFlow()
+
+    fun notifyChanged() {
+        revision.update { it + 1L }
     }
 }

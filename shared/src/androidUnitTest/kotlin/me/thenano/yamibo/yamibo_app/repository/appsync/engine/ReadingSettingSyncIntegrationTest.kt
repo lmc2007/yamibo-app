@@ -5,6 +5,8 @@ import io.github.littlesurvival.dto.value.FormHash
 import io.github.littlesurvival.dto.value.ThreadId
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -515,6 +517,53 @@ class ReadingSettingSyncIntegrationTest {
     }
 
     @Test
+    fun backgroundSyncInvalidatesOpenFavoritesWhenItRestoresOrClearsAGroup() = runBlocking {
+        val file = Files.createTempFile("yamibo-appsync-favorites", ".db")
+        val url = "jdbc:sqlite:$file"
+        val remote = MemoryJournalRemote()
+        val binding = SyncAccountBinding("test-account")
+        val empty = YamiboBackupFile(appVersionCode = 1, createdAt = 1)
+        val backup = empty.copy(favorites = BackupFavorites(
+            categories = listOf(BackupFavoriteCategory(10, "background-category", "Saved", 0, 1, 1)),
+        ))
+        try {
+            JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { writerDriver ->
+                JdbcSqliteDriver(url).use { workerDriver ->
+                    val writer = Device(writerDriver, binding, remote, "writer")
+                    val worker = Device(workerDriver, binding, remote, "worker")
+                    JdbcSqliteDriver(url).use { foregroundDriver ->
+                        val foreground = FavoriteStoreRepositoryImpl(Database(foregroundDriver))
+                        val updates = Channel<List<String>>(Channel.UNLIMITED)
+                        val observer = launch {
+                            foreground.favoriteItemRevision
+                                .map { foreground.getCategories().map { it.name } }
+                                .distinctUntilChanged()
+                                .collect { updates.send(it) }
+                        }
+                        try {
+                            assertEquals(emptyList(), withTimeout(3_000) { updates.receive() })
+                            writer.backup(backup).restoreBackup("fixture", BackupRepository.RestoreMode.Merge).getOrThrow()
+                            writer.sync()
+                            worker.sync()
+                            assertEquals(listOf("Saved"), foreground.getCategories().map { it.name })
+                            assertEquals(listOf("Saved"), withTimeout(3_000) { updates.receive() })
+
+                            writer.backup(empty).restoreBackup("fixture", BackupRepository.RestoreMode.Overwrite).getOrThrow()
+                            writer.sync()
+                            worker.sync()
+                            assertEquals(emptyList(), withTimeout(3_000) { updates.receive() })
+                        } finally {
+                            observer.cancelAndJoin()
+                        }
+                    }
+                }
+            }
+        } finally {
+            Files.deleteIfExists(file)
+        }
+    }
+
+    @Test
     fun restoredImageHistoryAndItsAnchorsSyncAndCanBeRemovedByOverwrite() = runBlocking {
         val remote = MemoryJournalRemote()
         val binding = SyncAccountBinding("test-account")
@@ -554,11 +603,11 @@ class ReadingSettingSyncIntegrationTest {
                 val first = Device(firstDriver, binding, remote, "first")
                 val second = Device(secondDriver, binding, remote, "second")
                 val category = BackupFavoriteCategory(10, "category-updates", "Updates", 0, 1, 1)
-                val identity = favoriteUpdateEventIdentity("ThreadNovel", 42, null, "Novel", listOf(43),
+                val identity = favoriteUpdateEventIdentity("ThreadNovel", 42, null, "NovelThread", listOf(43),
                     false, 10, "New chapter", "Story")
                 val event = BackupFavoriteUpdateEvent(
                     identity.syncId, identity.sourceFingerprint, identity.sourceDiscriminator,
-                    "ThreadNovel", 42, null, 44, "Forum", "Story", "Chapter", "Novel", "New chapter",
+                    "ThreadNovel", 42, null, 44, "Forum", "Story", "Chapter", "NovelThread", "New chapter",
                     listOf(43), null, 10, 11, null, false,
                 )
                 val backup = YamiboBackupFile(appVersionCode = 1, createdAt = 1,
@@ -591,6 +640,30 @@ class ReadingSettingSyncIntegrationTest {
                 assertEquals(first.db.favoriteUpdateEventQueries.getById(localEvent.id).executeAsOne().dismissedAt,
                     second.db.favoriteUpdateEventQueries.getAll().executeAsList().single().dismissedAt)
             }
+        }
+    }
+
+    @Test
+    fun invalidFavoriteUpdateModeIsRejectedOnRestoreAndIgnoredWhenAlreadyStored() = runBlocking {
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { driver ->
+            val device = Device(driver, SyncAccountBinding("test-account"), MemoryJournalRemote(), "first")
+            val identity = favoriteUpdateEventIdentity("ThreadNovel", 42, null, "UnknownMode", listOf(43),
+                false, 10, "New chapter", "Story")
+            val event = BackupFavoriteUpdateEvent(
+                identity.syncId, identity.sourceFingerprint, identity.sourceDiscriminator,
+                "ThreadNovel", 42, null, 44, "Forum", "Story", "Chapter", "UnknownMode", "New chapter",
+                listOf(43), null, 10, null, null, false,
+            )
+            val backup = YamiboBackupFile(appVersionCode = 1, createdAt = 1,
+                favoriteUpdates = BackupFavoriteUpdates(events = listOf(event)))
+            assertTrue(device.backup(backup).restoreBackup("fixture", BackupRepository.RestoreMode.Merge).isFailure)
+            assertTrue(device.db.favoriteUpdateEventQueries.getAll().executeAsList().isEmpty())
+
+            device.db.favoriteUpdateEventQueries.upsertBySyncId(
+                "ThreadNovel", 42, null, 44, "Forum", "Story", "Chapter", "UnknownMode", "New chapter",
+                "43", null, 10, null, null, 0, identity.syncId, identity.sourceFingerprint, identity.sourceDiscriminator,
+            )
+            assertTrue(device.createFavoriteUpdatesRepository().getActiveEvents().isEmpty())
         }
     }
 

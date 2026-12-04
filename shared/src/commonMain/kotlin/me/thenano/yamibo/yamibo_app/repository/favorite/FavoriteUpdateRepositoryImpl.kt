@@ -238,7 +238,7 @@ class FavoriteUpdateRepositoryImpl internal constructor(
     }
 
     override suspend fun getActiveEvents(): List<UpdateEvent> =
-        eventQueries.getActive().executeAsList().map { it.toModel() }
+        eventQueries.getActive().executeAsList().mapNotNull { it.toModelOrNull() }
 
     override suspend fun getActiveEventsFiltered(): List<UpdateEvent> {
         val events = getActiveEvents()
@@ -1044,8 +1044,9 @@ class FavoriteUpdateRepositoryImpl internal constructor(
         RunStatus.CANCELED -> RunState.Idle
     }
 
-    private fun FavoriteUpdateEvent.toModel(): UpdateEvent =
-        UpdateEvent(
+    private fun FavoriteUpdateEvent.toModelOrNull(): UpdateEvent? {
+        val targetMode = TargetMode.entries.firstOrNull { it.name == mode } ?: return null
+        return UpdateEvent(
             id = id,
             targetType = FavoriteStoreRepository.FavoriteTargetType.fromStorage(targetType),
             targetId = targetId,
@@ -1054,7 +1055,7 @@ class FavoriteUpdateRepositoryImpl internal constructor(
             forumName = forumName,
             title = title,
             latestPostTitle = latestPostTitle,
-            mode = TargetMode.valueOf(mode),
+            mode = targetMode,
             summary = summary,
             detailIds = detailIds.csvLongs(),
             coverUrl = coverUrl,
@@ -1063,6 +1064,8 @@ class FavoriteUpdateRepositoryImpl internal constructor(
             dismissedAt = dismissedAt,
             ambiguous = ambiguous == 1L,
         )
+
+    }
 
     private fun FavoriteUpdateFidFilter.toModel(): FidFilter =
         FidFilter(

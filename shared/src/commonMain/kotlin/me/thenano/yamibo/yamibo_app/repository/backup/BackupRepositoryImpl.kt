@@ -5,7 +5,9 @@ import me.thenano.yamibo.yamibo_app.repository.storeTextPositionDetail
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import me.thenano.yamibo.yamibo_app.Database
+import me.thenano.yamibo.yamibo_app.i18n.i18n
 import me.thenano.yamibo.yamibo_app.repository.BackupRepository
+import me.thenano.yamibo.yamibo_app.repository.FavoriteUpdateRepository.TargetMode
 import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType
 import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterSyncKey
 import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterSyncValue
@@ -14,6 +16,7 @@ import me.thenano.yamibo.yamibo_app.repository.chapterstate.clearChapterProjecti
 import me.thenano.yamibo.yamibo_app.repository.chapterstate.projectChapterSetting
 import me.thenano.yamibo.yamibo_app.repository.contentcover.contentCoverPreferenceSyncSnapshot
 import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteStoreRepositoryImpl
+import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteStoreRevision
 import me.thenano.yamibo.yamibo_app.repository.settings.core.*
 import me.thenano.yamibo.yamibo_app.repository.settings.enumerateForumReadingModes
 import me.thenano.yamibo.yamibo_app.repository.settings.imageReaderModeSyncSnapshot
@@ -439,7 +442,8 @@ class BackupRepositoryImpl(
         val categorySyncIds = categoryQueries.getAll().executeAsList()
             .associate { it.id to it.syncId }
         return BackupFavoriteUpdates(
-            events = updateEventQueries.getAll().executeAsList().map { event ->
+            events = updateEventQueries.getAll().executeAsList().mapNotNull { event ->
+                if (TargetMode.entries.none { it.name == event.mode }) return@mapNotNull null
                 val detailIds = event.detailIds.csvLongs()
                 val identity = favoriteUpdateEventIdentity(
                     targetType = event.targetType,
@@ -587,6 +591,7 @@ class BackupRepositoryImpl(
             require(it.updatedAt >= 0L) { "章節進度時間無效" }
         }
         val normalizedEvents = updates.events.map { event ->
+            require(TargetMode.entries.any { it.name == event.mode }) { i18n("更新紀錄類型無效") }
             require(event.detectedAt >= 0L) { "更新紀錄時間無效" }
             val expected = favoriteUpdateEventIdentity(
                 targetType = event.targetType,
@@ -867,7 +872,9 @@ class BackupRepositoryImpl(
                 val collectionId = collectionIdMap[ref.collectionLocalId] ?: return@forEach
                 itemCollectionQueries.insertCrossRef(itemId, collectionId, ref.createdAt)
             }
-            recordRestoredFavorites?.invoke()
+            if (recordRestoredFavorites?.invoke() == true) {
+                afterCommit { FavoriteStoreRevision.notifyChanged() }
+            }
 
             backup.notes.forEach note@{
                 val existing = noteQueries.getByTarget(it.targetType, it.targetId, it.authorId)

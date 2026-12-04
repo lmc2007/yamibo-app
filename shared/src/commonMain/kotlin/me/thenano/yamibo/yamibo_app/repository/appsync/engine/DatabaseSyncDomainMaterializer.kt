@@ -3,6 +3,7 @@ package me.thenano.yamibo.yamibo_app.repository.appsync.engine
 import me.thenano.yamibo.yamibo_app.repository.storeImagePositionDetail
 import me.thenano.yamibo.yamibo_app.repository.storeTextPositionDetail
 import me.thenano.yamibo.yamibo_app.Database
+import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteStoreRevision
 import me.thenano.yamibo.yamibo_app.repository.appsync.isAppSyncLocalOnlySetting
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncScalarSettingsProjection
 import me.thenano.yamibo.yamibo_app.repository.appsync.appSyncThreadCoverOrNull
@@ -86,6 +87,7 @@ internal class DatabaseSyncDomainMaterializer(
                 category.id,
             )
         }
+        FavoriteStoreRevision.notifyChanged()
     }
 
     override fun clearSyncableData() {
