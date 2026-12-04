@@ -53,7 +53,6 @@ internal class BulkDeleteGuard(
         operations: List<SyncOperation>,
         domainEntityCount: (SyncDomainId) -> Int,
     ): BulkDeleteGuardResult {
-        val accepted = operations.toMutableList()
         val quarantined = mutableListOf<SyncQuarantinedOperation>()
         operations
             .filter { it.kind == SyncOperationKind.Delete }
@@ -61,45 +60,42 @@ internal class BulkDeleteGuard(
             .forEach { (domainId, deletes) ->
                 val total = domainEntityCount(domainId).coerceAtLeast(0)
                 val threshold = AppSyncBulkDeletePolicy.threshold(domainId)
-                val exceedsAbsolute = deletes.size > threshold.absoluteCount
-                val exceedsFraction = total > 0 && deletes.size.toDouble() / total > threshold.fraction
-                if (!exceedsAbsolute || !exceedsFraction) return@forEach
-
-                val authorizationIds = deletes.map { it.bulkDeleteAuthorizationId }.distinct()
-                val authorization = authorizationIds.singleOrNull()?.let(authorizationLookup)
-                val storedAuthorizationValid = authorization != null &&
-                    authorization.domainId == domainId.value &&
-                    authorization.operationCount == deletes.size.toLong() &&
-                    deletes.all { it.createdAtEpochMillis <= authorization.expiresAtEpochMillis }
-                val embeddedAuthorizationValid =
-                    authorizationIds.singleOrNull() != null &&
-                        deletes.mapNotNull {
-                            it.fields[AppSyncBulkDeleteProofFields.SCOPE]?.takeIf(String::isNotBlank)
-                        }.distinct().size == 1 &&
-                        deletes.all {
-                            !it.fields[AppSyncBulkDeleteProofFields.SCOPE].isNullOrBlank()
-                        } &&
-                        deletes.all {
-                            it.fields[AppSyncBulkDeleteProofFields.COUNT]?.toLongOrNull() ==
-                                deletes.size.toLong()
-                        } &&
-                        deletes.all {
-                            val expiresAt = it.fields[AppSyncBulkDeleteProofFields.EXPIRES_AT]
-                                ?.toLongOrNull()
-                                ?: return@all false
-                            it.createdAtEpochMillis <= expiresAt
-                        }
-                val valid = storedAuthorizationValid || embeddedAuthorizationValid
-                if (!valid) {
-                    deletes.forEach { operation ->
-                        accepted.remove(operation)
-                        quarantined += SyncQuarantinedOperation(
-                            operation = operation,
-                            reason = "Suspicious bulk delete lacks matching authorization",
-                        )
+                val unconfirmed = deletes.groupBy { operation ->
+                    Triple(operation.accountBinding, operation.replicaKey, operation.bulkDeleteAuthorizationId)
+                }.flatMap { (group, batch) ->
+                    val authorizationId = group.third
+                    if (authorizationId != null && isAuthorized(domainId, authorizationId, batch)) {
+                        emptyList()
+                    } else {
+                        batch
+                    }
+                }
+                if (unconfirmed.size > threshold.absoluteCount &&
+                    total > 0 && unconfirmed.size.toDouble() / total > threshold.fraction
+                ) {
+                    quarantined += unconfirmed.map { operation ->
+                        SyncQuarantinedOperation(operation, "Suspicious bulk delete lacks matching authorization")
                     }
                 }
             }
-        return BulkDeleteGuardResult(accepted, quarantined)
+        val rejected = quarantined.mapTo(hashSetOf()) { it.operation.operationId }
+        return BulkDeleteGuardResult(operations.filterNot { it.operationId in rejected }, quarantined)
+    }
+
+    private fun isAuthorized(domainId: SyncDomainId, authorizationId: String, batch: List<SyncOperation>): Boolean {
+        val stored = authorizationLookup(authorizationId)
+        if (stored != null && stored.domainId == domainId.value && stored.operationCount == batch.size.toLong() &&
+            batch.all { it.createdAtEpochMillis <= stored.expiresAtEpochMillis }
+        ) {
+            return true
+        }
+        val commonScope = batch.first().fields[AppSyncBulkDeleteProofFields.SCOPE]
+        if (commonScope.isNullOrBlank()) return false
+        return batch.all { operation ->
+            val expiresAt = operation.fields[AppSyncBulkDeleteProofFields.EXPIRES_AT]?.toLongOrNull() ?: return@all false
+            operation.fields[AppSyncBulkDeleteProofFields.SCOPE] == commonScope &&
+                operation.fields[AppSyncBulkDeleteProofFields.COUNT]?.toLongOrNull() == batch.size.toLong() &&
+                operation.createdAtEpochMillis <= expiresAt
+        }
     }
 }

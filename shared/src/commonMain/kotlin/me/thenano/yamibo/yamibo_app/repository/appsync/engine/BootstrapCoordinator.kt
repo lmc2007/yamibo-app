@@ -45,7 +45,7 @@ internal class BootstrapCoordinator(
         LocalProjectionRepairPlanner(),
     private val nowMillis: () -> Long,
     private val inactiveAfterMillis: Long = 90L * 24 * 60 * 60 * 1_000,
-    private val captureLocalSnapshot: () -> CapturedBootstrapSnapshot = {
+    private val captureLocalSnapshot: (SyncAccountBinding) -> CapturedBootstrapSnapshot = {
         CapturedBootstrapSnapshot(emptyList(), "empty")
     },
 ) {
@@ -59,21 +59,28 @@ internal class BootstrapCoordinator(
         val inactive = heartbeat != null && nowMillis() - heartbeat > inactiveAfterMillis
         val accountChanged = installation.accountBinding != null &&
             installation.accountBinding != accountBinding
+        val explicitlyRequiredRejoin = installation.accountBinding == accountBinding &&
+            installation.state == AppSyncInstallationState.RebootstrapRequired
         if (accountChanged) {
             store.updateState(AppSyncInstallationState.RebootstrapRequired)
         }
-        store.updateState(AppSyncInstallationState.Bootstrapping)
+        // Keep explicit same-account admission durable until the replacement transaction commits.
+        if (!explicitlyRequiredRejoin) store.updateState(AppSyncInstallationState.Bootstrapping)
+
+        fun pauseUnlessRejoinRequired(state: AppSyncInstallationState) {
+            if (!explicitlyRequiredRejoin) store.updateState(state)
+        }
 
         val cloud = when (val result = remote.loadJournals(accountBinding, forceDiscovery)) {
             is AppSyncJournalLoadResult.Success -> result
             AppSyncJournalLoadResult.NotLoggedIn -> {
-                store.updateState(AppSyncInstallationState.PausedAuth)
+                pauseUnlessRejoinRequired(AppSyncInstallationState.PausedAuth)
                 return AppSyncBootstrapResult.Paused("Yamibo login is unavailable")
             }
             is AppSyncJournalLoadResult.RetryableFailure ->
                 return AppSyncBootstrapResult.RetryableFailure(result.reason)
             is AppSyncJournalLoadResult.TerminalFailure -> {
-                store.updateState(AppSyncInstallationState.PausedProvider)
+                pauseUnlessRejoinRequired(AppSyncInstallationState.PausedProvider)
                 return AppSyncBootstrapResult.Paused(result.reason)
             }
         }
@@ -85,7 +92,7 @@ internal class BootstrapCoordinator(
             ),
         )
         if (inactive && checkpoint == null) {
-            store.updateState(AppSyncInstallationState.PausedProvider)
+            pauseUnlessRejoinRequired(AppSyncInstallationState.PausedProvider)
             return AppSyncBootstrapResult.Paused(
                 "A verified checkpoint is required before a device inactive for 90 days can publish",
             )
@@ -105,7 +112,7 @@ internal class BootstrapCoordinator(
                 remotePublishedThrough,
             )
             if (checkpoint.envelope.payload.coverage[oldReplica] < requiredSequence) {
-                store.updateState(AppSyncInstallationState.PausedProvider)
+                pauseUnlessRejoinRequired(AppSyncInstallationState.PausedProvider)
                 return AppSyncBootstrapResult.Paused(
                     "Verified checkpoint does not cover the inactive device epoch",
                 )
@@ -145,7 +152,7 @@ internal class BootstrapCoordinator(
             null
         } else {
             try {
-                captureLocalSnapshot()
+                captureLocalSnapshot(accountBinding)
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
                 return AppSyncBootstrapResult.Paused(
@@ -158,7 +165,7 @@ internal class BootstrapCoordinator(
         if (capturesMigration) {
             try {
                 val migrationDrafts = if (mode == AppSyncBootstrapMode.Join) {
-                    localProjectionRepairPlanner.plan(
+                    localProjectionRepairPlanner.planFirstJoin(
                         requireNotNull(capturedSnapshot).migrationDrafts,
                         cloudReduction.entities,
                     )
@@ -247,7 +254,9 @@ internal class BootstrapCoordinator(
                 verifiedAtEpochMillis = appliedAt,
             )
         }
+        val sameAccountRejoin = mode == AppSyncBootstrapMode.Join && installation.accountBinding == accountBinding
         try {
+            var rejoinDrafts = emptyList<LocalSyncOperationDraft>()
             store.completeBootstrap(
                 accountBinding = accountBinding,
                 result = reduction,
@@ -258,7 +267,33 @@ internal class BootstrapCoordinator(
                     installation.accountBinding != null,
                 checkpoint = checkpointRecord,
                 domainMutation = {
+                    if (sameAccountRejoin) {
+                        check(store.installation()?.accountBinding == accountBinding) {
+                            "Installation account changed during rejoin"
+                        }
+                        rejoinDrafts = localProjectionRepairPlanner.planSameAccountRejoin(
+                            requireNotNull(capturedSnapshot).migrationDrafts,
+                            domainState.currentState(),
+                            it.entities,
+                        )
+                    }
                     domainState.adoptCheckpointWithinTransaction(it.entities.values)
+                },
+                afterIdentityInstalled = {
+                    if (rejoinDrafts.isNotEmpty()) {
+                        store.appendLocalOperations(
+                            accountBinding = accountBinding,
+                            drafts = rejoinDrafts,
+                            causalContext = store.causalContext(),
+                            createdAtEpochMillis = appliedAt,
+                            origin = SyncOperationOrigin.Migration,
+                        ) { operations ->
+                            // These identities are absent from the adopted state. Apply only the new entities.
+                            val migrated = reducer.reduce(emptyMap(), operations)
+                            check(migrated.quarantined.isEmpty()) { "Rejoin migration produced invalid operations" }
+                            domainState.applyWithinTransaction(migrated)
+                        }
+                    }
                 },
             )
         } catch (error: Throwable) {

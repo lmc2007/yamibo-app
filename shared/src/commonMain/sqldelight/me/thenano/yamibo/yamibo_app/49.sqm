@@ -1,0 +1,7 @@
+-- Preserve RSS read decisions made before the chapter-state projection was authoritative.
+INSERT OR IGNORE INTO LocalChapterState(
+    targetType, parentId, targetId, title, read, progressPercent, lastPageIndex, totalPages, updatedAt
+)
+SELECT 'RssSearchThread', subscriptionId, threadId, title, 1, 100, NULL, NULL, readAt
+FROM RssSearchSubscriptionResult
+WHERE readAt IS NOT NULL;

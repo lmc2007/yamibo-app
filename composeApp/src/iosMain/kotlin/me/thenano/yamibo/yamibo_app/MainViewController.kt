@@ -69,7 +69,7 @@ import me.thenano.yamibo.yamibo_app.repository.inapplinknavigation.DefaultInAppL
 import me.thenano.yamibo.yamibo_app.repository.settings.AppSettingsRepository
 import me.thenano.yamibo.yamibo_app.repository.settings.MangaReaderSettingsRepository
 import me.thenano.yamibo.yamibo_app.repository.settings.NovelReaderSettingsRepository
-import me.thenano.yamibo.yamibo_app.repository.settings.SettingsImageReaderModeOverrideRepository
+import me.thenano.yamibo.yamibo_app.repository.settings.createImageReaderModeOverrideRepository
 import me.thenano.yamibo.yamibo_app.repository.userspace.BlogRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.userspace.UserSpaceRepositoryImpl
 import me.thenano.yamibo.yamibo_app.store.IOSCookieStore
@@ -152,7 +152,9 @@ fun MainViewController() = ComposeUIViewController {
     val appSettingsRepository = remember { AppSettingsRepository(settingsStore) }
     val novelReaderSettingsRepository = remember { NovelReaderSettingsRepository(settingsStore) }
     val mangaReaderSettingsRepository = remember { MangaReaderSettingsRepository(settingsStore) }
-    val imageReaderModeOverrideRepository = remember { SettingsImageReaderModeOverrideRepository(settingsStore) }
+    val imageReaderModeOverrideRepository = remember {
+        createImageReaderModeOverrideRepository(settingsStore, appDatabase.takeIf { appSyncService != null })
+    }
     remember(appSyncService, appSettingsRepository, novelReaderSettingsRepository, mangaReaderSettingsRepository) {
         appSyncService?.registerSyncableSettings(
             listOf(appSettingsRepository, novelReaderSettingsRepository, mangaReaderSettingsRepository),
@@ -177,7 +179,7 @@ fun MainViewController() = ComposeUIViewController {
     }
 
     val forumRepository = remember {
-        IOSForumRepository(cookieStore, yamiboClient, diskCacheFactory, forumFavoriteStore)
+        IOSForumRepository(cookieStore, yamiboClient, diskCacheFactory, forumFavoriteStore, appSyncService)
     }
     val threadRepository = remember { IOSThreadRepository(cookieStore, yamiboClient, diskCacheFactory) }
     val userSpaceRepository = remember { UserSpaceRepositoryImpl(cookieStore, yamiboClient, diskCacheFactory) }
@@ -253,6 +255,7 @@ fun MainViewController() = ComposeUIViewController {
             settingsRegistries = listOf(appSettingsRepository, novelReaderSettingsRepository, mangaReaderSettingsRepository),
             storageProvider = backupStorageProvider,
             appVersionCode = AppVersion.VersionCode.toInt(),
+            currentSmartComicOwner = { authRepository.currentUser()?.uid?.value?.toLong() },
         )
     }
     remember(appSyncService, backupRepository) {
@@ -269,6 +272,7 @@ fun MainViewController() = ComposeUIViewController {
             settingsRegistries = listOf(appSettingsRepository, novelReaderSettingsRepository, mangaReaderSettingsRepository),
             storageProvider = PanCloudBackupStorageProvider(panCloudApiClient, panCloudAccountRepository),
             appVersionCode = AppVersion.VersionCode.toInt(),
+            currentSmartComicOwner = { authRepository.currentUser()?.uid?.value?.toLong() },
         )
     }
     androidx.compose.runtime.LaunchedEffect(appSyncService, panCloudApiClient, panCloudAccountRepository) {
@@ -312,9 +316,9 @@ fun MainViewController() = ComposeUIViewController {
     val readHistoryRepository = remember {
         appSyncService.readHistoryRepository(IOSReadHistoryRepository(appDatabase))
     }
-    val chapterStateRepository = remember { IOSLocalChapterStateRepository(dbFactory) }
+    val chapterStateRepository = remember { me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterStateRepositoryImpl.withAppSync(appDatabase, appSyncService) }
     val contentCoverRepository = remember {
-        ContentCoverRepositoryImpl(Database(dbFactory.createDriver()))
+        ContentCoverRepositoryImpl(appDatabase, settingsStore)
     }
     val signRepository = remember {
         IOSSignRepository(

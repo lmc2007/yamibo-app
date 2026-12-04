@@ -75,7 +75,7 @@ import me.thenano.yamibo.yamibo_app.repository.settings.AppSettingsRepository
 import me.thenano.yamibo.yamibo_app.repository.forumnovel.AndroidForumNovelShelfRepository
 import me.thenano.yamibo.yamibo_app.repository.settings.MangaReaderSettingsRepository
 import me.thenano.yamibo.yamibo_app.repository.settings.NovelReaderSettingsRepository
-import me.thenano.yamibo.yamibo_app.repository.settings.SettingsImageReaderModeOverrideRepository
+import me.thenano.yamibo.yamibo_app.repository.settings.createImageReaderModeOverrideRepository
 import me.thenano.yamibo.yamibo_app.repository.userspace.BlogRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.userspace.UserSpaceRepositoryImpl
 import me.thenano.yamibo.yamibo_app.store.AndroidCookieStore
@@ -207,7 +207,9 @@ class MainActivity : ComponentActivity() {
             val appSettingsRepository = remember { AppSettingsRepository(settingsStore) }
             val novelReaderSettingsRepository = remember { NovelReaderSettingsRepository(settingsStore) }
             val mangaReaderSettingsRepository = remember { MangaReaderSettingsRepository(settingsStore) }
-            val imageReaderModeOverrideRepository = remember { SettingsImageReaderModeOverrideRepository(settingsStore) }
+            val imageReaderModeOverrideRepository = remember {
+                createImageReaderModeOverrideRepository(settingsStore, appDatabase.takeIf { appSyncService != null })
+            }
             DisposableEffect(
                 appSyncService,
                 appSettingsRepository,
@@ -237,7 +239,7 @@ class MainActivity : ComponentActivity() {
             }
             
             val forumRepository = remember {
-                AndroidForumRepository(cookieStore, yamiboClient, diskCacheFactory, forumFavoriteStore)
+                AndroidForumRepository(cookieStore, yamiboClient, diskCacheFactory, forumFavoriteStore, appSyncService)
             }
             val threadRepository = remember { AndroidThreadRepository(cookieStore, yamiboClient, diskCacheFactory) }
             val userSpaceRepository = remember { UserSpaceRepositoryImpl(cookieStore, yamiboClient, diskCacheFactory) }
@@ -247,7 +249,7 @@ class MainActivity : ComponentActivity() {
             val favoriteRepository = remember { appSyncService.favoriteStoreRepository(appDatabase) }
             val detailNoteRepository = remember { appSyncService.detailNoteRepository(appDatabase) }
             val bookMarkRepository = remember { appSyncService.bookMarkRepository(appDatabase) }
-            val chapterStateRepository = remember { AndroidLocalChapterStateRepository(dbFactory) }
+            val chapterStateRepository = remember { me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterStateRepositoryImpl.withAppSync(appDatabase, appSyncService) }
             val remoteFavoriteRepository = remember { AndroidFavoriteRepository(cookieStore, yamiboClient) }
             val favoriteSyncRepository = remember {
                 FavoriteSyncRepositoryImpl(
@@ -316,6 +318,7 @@ class MainActivity : ComponentActivity() {
                     settingsRegistries = listOf(appSettingsRepository, novelReaderSettingsRepository, mangaReaderSettingsRepository),
                     storageProvider = backupStorageProvider,
                     appVersionCode = AppVersion.VersionCode.toInt(),
+                    currentSmartComicOwner = { authRepository.currentUser()?.uid?.value?.toLong() },
                 )
             }
             DisposableEffect(appSyncService, backupRepository) {
@@ -336,6 +339,7 @@ class MainActivity : ComponentActivity() {
                     settingsRegistries = listOf(appSettingsRepository, novelReaderSettingsRepository, mangaReaderSettingsRepository),
                     storageProvider = PanCloudBackupStorageProvider(panCloudApiClient, panCloudAccountRepository),
                     appVersionCode = AppVersion.VersionCode.toInt(),
+                    currentSmartComicOwner = { authRepository.currentUser()?.uid?.value?.toLong() },
                 )
             }
             LaunchedEffect(appSyncService, panCloudApiClient, panCloudAccountRepository) {
@@ -402,7 +406,7 @@ class MainActivity : ComponentActivity() {
                 appSyncService.readHistoryRepository(AndroidReadHistoryRepository(appDatabase))
             }
             val contentCoverRepository = remember {
-                ContentCoverRepositoryImpl(Database(dbFactory.createDriver()))
+                ContentCoverRepositoryImpl(appDatabase, settingsStore)
             }
             val signRepository = remember {
                 AndroidSignRepository(

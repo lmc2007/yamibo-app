@@ -25,6 +25,9 @@ import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
 import me.thenano.yamibo.yamibo_app.repository.contentcover.normalizeCoverUrl
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncIdentityGenerator
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncMutationRecorder
+import me.thenano.yamibo.yamibo_app.repository.rss.RSS_SUBSCRIPTION_DOMAIN
+import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
+import me.thenano.yamibo.yamibo_app.repository.rss.rssSyncReferenceId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncDomainId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncEntityId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKind
@@ -37,8 +40,7 @@ class FavoriteStoreRepositoryImpl internal constructor(
     private val db: Database,
     private val mutationRecorder: AppSyncMutationRecorder? = null,
 ) : FavoriteStoreRepository {
-    private val favoriteItemRevisionState = MutableStateFlow(0L)
-    override val favoriteItemRevision: StateFlow<Long> = favoriteItemRevisionState.asStateFlow()
+    override val favoriteItemRevision: StateFlow<Long> = FavoriteStoreRevision.changes
     private val categoryQueries = db.localFavoriteCategoryQueries
     private val collectionQueries = db.localFavoriteCollectionQueries
     private val itemQueries = db.localFavoriteItemQueries
@@ -646,7 +648,7 @@ class FavoriteStoreRepositoryImpl internal constructor(
     }
 
     private fun notifyFavoriteItemsChanged() {
-        favoriteItemRevisionState.update { it + 1L }
+        FavoriteStoreRevision.notifyChanged()
     }
 
     private fun addThreadFavorite(
@@ -971,17 +973,31 @@ class FavoriteStoreRepositoryImpl internal constructor(
         var completed = false
         var result: Any? = null
         recorder.recordCommand {
-            val before = captureSyncProjection()
+            val before = captureSyncProjection(includeRssSubscriptions = true)
             result = mutation()
             completed = true
-            val after = captureSyncProjection()
-            projectionDiff(before, after)
+            val after = captureSyncProjection(includeRssSubscriptions = true)
+            projectionDiff(before, after, recorder)
         }
         check(completed) { "Favorite mutation did not complete" }
         return result as T
     }
 
-    private fun captureSyncProjection(): Map<ProjectedEntityKey, ProjectedEntity> {
+    /** Call before changing favorite rows, and invoke the result inside the same restore transaction. */
+    internal fun captureBackupRestoreSync(overwrite: Boolean): () -> Boolean {
+        val recorder = mutationRecorder ?: return { false }
+        val before = captureSyncProjection()
+        return {
+            val after = captureSyncProjection()
+            val changes = projectionDiff(before, after, recorder)
+            val (deletions, updates) = changes.partition { it.kind == SyncOperationKind.Delete }
+            recorder.recordBatch(updates.filter { overwrite || it.kind != SyncOperationKind.RelationRemove }) {}
+            if (overwrite) recorder.recordAuthorizedDeleteBatch(deletions, "backup:overwrite-favorites") {}
+            changes.isNotEmpty()
+        }
+    }
+
+    private fun captureSyncProjection(includeRssSubscriptions: Boolean = false): Map<ProjectedEntityKey, ProjectedEntity> {
         val categories = categoryQueries.getAll().executeAsList()
         val categorySyncIds = categories.mapNotNull { category ->
             category.syncId?.let { category.id to it }
@@ -991,10 +1007,20 @@ class FavoriteStoreRepositoryImpl internal constructor(
             collection.syncId?.let { collection.id to it }
         }.toMap()
         val items = itemQueries.getAll().executeAsList()
-        val itemKeys = items.associate { item ->
-            item.id to favoriteItemEntityId(item.targetType, item.targetId, item.authorId)
+        val subscriptions = rssSubscriptionQueries.getAll().executeAsList().associate { subscription ->
+            subscription.id to rssSearchSubscriptionSyncId(subscription.query, subscription.forumId)
         }
+        val itemKeys = items.mapNotNull { item ->
+            val targetId = if (item.targetType == FavoriteTargetType.RssSearch.name) {
+                subscriptions[item.targetId]?.let(::rssSyncReferenceId) ?: return@mapNotNull null
+            } else item.targetId
+            item.id to favoriteItemEntityId(item.targetType, targetId, item.authorId)
+        }.toMap()
         val result = linkedMapOf<ProjectedEntityKey, ProjectedEntity>()
+        if (includeRssSubscriptions) {
+            // Favorite mutations can delete subscriptions. Creation and updates belong to the RSS repository.
+            subscriptions.values.forEach { result.putEntity(RSS_SUBSCRIPTION_DOMAIN, it, emptyMap()) }
+        }
 
         categories.forEach { category ->
             val syncId = category.syncId ?: return@forEach
@@ -1026,13 +1052,11 @@ class FavoriteStoreRepositoryImpl internal constructor(
             )
         }
         items.forEach { item ->
+            val itemKey = itemKeys[item.id] ?: return@forEach
             result.putEntity(
                 domain = "favorite.item",
-                entityId = favoriteItemEntityId(item.targetType, item.targetId, item.authorId),
-                fields = mapOf(
-                    "targetType" to item.targetType,
-                    "targetId" to item.targetId.toString(),
-                    "authorId" to item.authorId.toString(),
+                entityId = itemKey,
+                fields = itemIdentityFields(itemKey) + mapOf(
                     "title" to item.title,
                     "coverUrl" to item.coverUrl,
                     "lastUpdatedTime" to item.lastUpdatedTime?.toString(),
@@ -1075,6 +1099,7 @@ class FavoriteStoreRepositoryImpl internal constructor(
     private fun projectionDiff(
         before: Map<ProjectedEntityKey, ProjectedEntity>,
         after: Map<ProjectedEntityKey, ProjectedEntity>,
+        recorder: AppSyncMutationRecorder,
     ): List<LocalSyncOperationDraft> {
         val keys = (before.keys + after.keys).sortedWith(
             compareBy<ProjectedEntityKey>({ FAVORITE_DOMAIN_ORDER[it.domain] ?: Int.MAX_VALUE }, { it.entityId }),
@@ -1082,8 +1107,8 @@ class FavoriteStoreRepositoryImpl internal constructor(
         return keys.mapNotNull { key ->
             val old = before[key]
             val new = after[key]
-            when {
-                old == null && new != null -> new.toDraft(
+            val change = when {
+                old == null && new != null && key.domain != RSS_SUBSCRIPTION_DOMAIN -> new.toDraft(
                     if (new.relation) SyncOperationKind.RelationAdd else SyncOperationKind.Put,
                 )
                 old != null && new == null -> old.toDraft(
@@ -1096,7 +1121,15 @@ class FavoriteStoreRepositoryImpl internal constructor(
                     }
                 }
                 else -> null
-            }
+            } ?: return@mapNotNull null
+            val latest = recorder.currentGeneration(key.domain, key.entityId, recreate = false)
+            val generation = if (change.kind == SyncOperationKind.Put || change.kind == SyncOperationKind.Patch) {
+                recorder.currentGeneration(key.domain, key.entityId)
+            } else latest
+            val draft = if (change.kind == SyncOperationKind.Patch && generation > latest) {
+                after.getValue(key).toDraft(SyncOperationKind.Put)
+            } else change
+            draft.copy(entityGeneration = generation)
         }
     }
 
@@ -1187,5 +1220,15 @@ class FavoriteStoreRepositoryImpl internal constructor(
             "favorite.item-category" to 40,
             "favorite.item-collection" to 50,
         )
+    }
+}
+
+/** Foreground and background repositories may use different connections to the same database. */
+internal object FavoriteStoreRevision {
+    private val revision = MutableStateFlow(0L)
+    val changes = revision.asStateFlow()
+
+    fun notifyChanged() {
+        revision.update { it + 1L }
     }
 }

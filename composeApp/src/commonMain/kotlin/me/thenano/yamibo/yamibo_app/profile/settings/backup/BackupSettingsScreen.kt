@@ -580,10 +580,12 @@ internal fun RestoreModeDialog(
     onDismiss: () -> Unit,
     onSelect: (BackupRepository.RestoreMode) -> Unit,
 ) {
+    val colors = YamiboTheme.colors
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = YamiboTheme.colors.creamBackground,
-        titleContentColor = YamiboTheme.colors.textDark,
+        containerColor = colors.creamBackground,
+        titleContentColor = colors.textOnBackground,
+        textContentColor = colors.textOnBackground,
         title = { Text(i18n("選擇還原方式"), fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -597,7 +599,13 @@ internal fun RestoreModeDialog(
         },
         confirmButton = {},
         dismissButton = {
-            SmallBackupButton(text = i18n("取消"), onClick = onDismiss)
+            TextButton(
+                onClick = onDismiss,
+                colors = ButtonDefaults.textButtonColors(
+                    contentColor = colors.textOnBackground,
+                    disabledContentColor = colors.textOnBackground.copy(alpha = 0.5f),
+                ),
+            ) { Text(i18n("取消")) }
         },
     )
 }

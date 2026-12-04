@@ -167,10 +167,9 @@ fun RssSearchSubscriptionDetailScreen(
             .associateBy { it.targetId }
     }
 
-    suspend fun reloadThreadChapterStates() {
-        threadChapterStates = chapterStateRepository
-            .getEntriesByParent(ChapterStateRepository.TargetType.RssSearchThread, subscriptionId)
-            .associateBy { it.targetId }
+    LaunchedEffect(subscriptionId, chapterStateRepository) {
+        chapterStateRepository.observeEntriesByParent(ChapterStateRepository.TargetType.RssSearchThread, subscriptionId)
+            .collect { threadChapterStates = it }
     }
 
     suspend fun refreshFavoriteState() {
@@ -193,7 +192,6 @@ fun RssSearchSubscriptionDetailScreen(
 
     LaunchedEffect(subscriptionId, stackSize) {
         reloadThreadBookMarks()
-        reloadThreadChapterStates()
         rssHistory = historyRepo.getRssSearchReaderModeHistoryPosition(subscriptionId)
         rssCatalogHistory = historyRepo.getRssCatalogThreadHistoryPosition(subscriptionId)
         rssHistory?.coverUrl?.let { contentCoverRepository.setAutomaticCover(coverKey, it) }
@@ -447,7 +445,6 @@ fun RssSearchSubscriptionDetailScreen(
                         },
                         onThreadClick = { thread -> navigateToThread(thread, page.threadSummaries, page.pageNav) },
                         bookmarkedThreadIds = threadBookMarkEntries.values.filter { it.bookmarked }.mapTo(mutableSetOf()) { it.targetId },
-                        readThreadIds = currentState.page.readThreadIds,
                         downloadEntries = rssDownloadEntries,
                         chapterStates = threadChapterStates,
                         historyThreadId = if (isMangaMode) {
@@ -522,8 +519,6 @@ fun RssSearchSubscriptionDetailScreen(
                 actionThread = null
                 scope.launch {
                     chapterStateRepository.setRead(ChapterStateRepository.TargetType.RssSearchThread, subscriptionId, thread.tid.value.toLong(), thread.title, true)
-                    repository.markRead(subscriptionId, thread.tid.value.toLong())
-                    reloadThreadChapterStates()
                     feedbackController.post(i18n("已標為已讀"))
                 }
             },
@@ -531,8 +526,6 @@ fun RssSearchSubscriptionDetailScreen(
                 actionThread = null
                 scope.launch {
                     chapterStateRepository.setRead(ChapterStateRepository.TargetType.RssSearchThread, subscriptionId, thread.tid.value.toLong(), thread.title, false)
-                    repository.markUnread(subscriptionId, thread.tid.value.toLong())
-                    reloadThreadChapterStates()
                     feedbackController.post(i18n("已標為未讀"))
                 }
             },
@@ -542,7 +535,6 @@ fun RssSearchSubscriptionDetailScreen(
                     val threadId = thread.tid.value.toLong()
                     if (isMangaMode) {
                         chapterStateRepository.clearTarget(ChapterStateRepository.TargetType.RssSearchThread, subscriptionId, threadId)
-                        repository.markUnread(subscriptionId, threadId)
                         if (rssHistory?.threadId == thread.tid) {
                             historyRepo.deleteRssSearchHistory(subscriptionId)
                             rssHistory = null
@@ -551,7 +543,6 @@ fun RssSearchSubscriptionDetailScreen(
                         historyRepo.deleteRssCatalogThreadHistory(subscriptionId)
                         rssCatalogHistory = null
                     }
-                    reloadThreadChapterStates()
                     loadPage(currentPage, preferCache = true)
                     feedbackController.post(i18n("已清除閱讀紀錄"))
                 }

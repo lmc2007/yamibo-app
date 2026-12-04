@@ -33,7 +33,7 @@ internal object PortableDomainManifest {
         included("TagCatalogReadingHistory", appSync = true),
         included("RssSearchReadingHistory", appSync = true),
         included("RssCatalogReadingHistory", appSync = true),
-        included("LocalChapterState", appSync = false),
+        included("LocalChapterState", appSync = true),
         included("ReadingTimeStat", appSync = true),
         included("FavoriteUpdateEvent", appSync = true),
         included("FavoriteUpdateFidChoice", appSync = true),

@@ -515,6 +515,11 @@ internal fun IImageReaderScreen.RenderImageReader() {
             isLoadingImages = true
 
             val unreadRequestedAt = pendingUnread[activeTid]
+            val smartProgress = if (restoreHistoryForActiveThread && smartMode && fid != null && linkedPost == null) {
+                authRepository.currentUser()?.uid?.let { smartCatalog.chapterProgress(it, fid, activeTid) }
+            } else null
+            val smartPosition = smartProgress?.takeIf { it.imageCount > 0 &&
+                (unreadRequestedAt == null || it.observedAt > unreadRequestedAt) }
             val (catalogHistory, savedImage, resetAt) = if (restoreHistoryForActiveThread && isCatalogMode) {
                 withMangaHistory {
                     val catalog = when {
@@ -526,23 +531,28 @@ internal fun IImageReaderScreen.RenderImageReader() {
                         val scope = position.anchor?.scopeAuthor
                         return position.anchor != null && (scope == null || activeAuthorId == null || scope == activeAuthorId)
                     }
-                    val exact = catalog?.let { historyRepo.getImagePositionAt(activeTid, it.lastVisitTime) }?.takeIf(::compatible)
-                    val image = exact ?: historyRepo.getLatestImagePosition(activeTid)?.takeIf {
-                        catalog == null || it.lastVisitTime >= catalog.lastVisitTime && compatible(it)
-                    }
-                    val reset = if (smartMode && fid != null) authRepository.currentUser()?.uid?.let {
-                        smartCatalog.chapterProgress(it, fid, activeTid)?.takeIf { row -> row.imageCount == 0L }?.observedAt
+                    val matchingObservation = smartPosition?.observedAt ?: catalog?.lastVisitTime
+                    val exact = matchingObservation?.let { historyRepo.getImagePositionAt(activeTid, it) }?.takeIf(::compatible)
+                    val image = exact ?: if (smartPosition == null) {
+                        historyRepo.getLatestImagePosition(activeTid)?.takeIf {
+                            catalog == null || it.lastVisitTime >= catalog.lastVisitTime && compatible(it)
+                        }
                     } else null
+                    // A finished mark without geometry must also keep older image history from resurfacing.
+                    val reset = smartProgress?.takeIf { it.imageCount == 0L }?.observedAt
                     val cutoff = listOfNotNull(unreadRequestedAt, reset).maxOrNull()
                     Triple(catalog?.takeIf { cutoff == null || it.lastVisitTime > cutoff },
-                        image?.takeIf { cutoff == null || it.lastVisitTime > cutoff }, cutoff)
+                        image?.takeIf { (cutoff == null || it.lastVisitTime > cutoff) &&
+                            (smartPosition == null || it.lastVisitTime == smartPosition.observedAt &&
+                                it.anchor?.forumPage?.toLong() == smartPosition.page) }, cutoff)
                 }
             } else Triple(null, null, null)
             val anchor = savedImage?.anchor?.takeIf {
                 it.scopeAuthor == null || it.scopeAuthor == activeAuthorId || isCatalogMode && !smartMode && activeAuthorId == null
             }
             val downloadKey = activeCatalogDownloadKey()
-            if (downloadKey != null && forceNetworkLoadTrigger == 0 && sourcePage == 1 && (anchor == null || anchor.forumPage == 1)) {
+            if (downloadKey != null && forceNetworkLoadTrigger == 0 && sourcePage == 1 && (anchor == null || anchor.forumPage == 1) &&
+                (smartPosition == null || smartPosition.page == 1L)) {
                 val localImages = when (downloadKey) {
                     is TagMangaChapterDownloadKey -> downloadRepository.getTagMangaChapterImages(downloadKey)
                     is RssMangaChapterDownloadKey -> downloadRepository.getRssMangaChapterImages(downloadKey)
@@ -573,6 +583,10 @@ internal fun IImageReaderScreen.RenderImageReader() {
                         val first = savedImage.firstVisibleItemIndex?.minus(1) ?: savedImage.pageIndex
                         restoreIndex = (first + archiveIndex - savedImage.pageIndex).coerceIn(localImages.indices)
                         restoreOffset = savedImage.firstVisibleItemOffset ?: 0
+                    } else if (smartPosition != null) {
+                        snapNextTransition = true
+                        currentPage = smartPosition.imageIndex.toInt().coerceIn(localImages.indices)
+                        restoreIndex = currentPage
                     } else if (catalogHistory != null) {
                         val history = catalogHistory
                         val historyPageIndex = when (history) {
@@ -607,14 +621,14 @@ internal fun IImageReaderScreen.RenderImageReader() {
             val recentText = if (smartMode && restoreHistoryForActiveThread) withContext(Dispatchers.Default) {
                 historyRepo.getLatestTextPosition(activeTid)
             } else null
-            val newerText = recentText?.takeIf { it.lastVisitTime > maxOf(savedImage?.lastVisitTime ?: 0L, resetAt ?: 0L) }
+            val newerText = recentText?.takeIf { it.lastVisitTime > maxOf(savedImage?.lastVisitTime ?: 0L, resetAt ?: 0L, smartPosition?.observedAt ?: 0L) }
             val textAnchor = newerText?.takeIf {
                 !skipTextAnchor && activeAuthorId != null && (it.floorAuthor ?: it.authorId) == activeAuthorId
             }
-            if ((textAnchor != null || anchor != null) && !usingOfflineFallback &&
+            if ((textAnchor != null || anchor != null || smartPosition != null) && !usingOfflineFallback &&
                 (fromModeSwitch || !offlineOnly || offlinePage?.tid != activeTid.value)) {
-                sourceAuthor = if (textAnchor != null) textAnchor.authorId else anchor?.scopeAuthor
-                val targetPage = textAnchor?.page ?: checkNotNull(anchor).forumPage
+                sourceAuthor = if (textAnchor != null) textAnchor.authorId else if (anchor != null) anchor.scopeAuthor else activeAuthorId
+                val targetPage = textAnchor?.page ?: anchor?.forumPage ?: checkNotNull(smartPosition).page.toInt()
                 if (sourcePage != targetPage) {
                     sourcePage = targetPage
                     return@LaunchedEffect
@@ -703,7 +717,17 @@ internal fun IImageReaderScreen.RenderImageReader() {
                                 val matchedImage = savedImage?.takeIf { anchor != null && anchor.forumPage == sourcePage }
                                 onRestoreScrollListState(matchedImage ?: catalogHistory)
                             }
-                            if (!didRestore) {
+                            if (!didRestore && smartPosition != null) {
+                                if (savedImage != null && anchor?.forumPage == sourcePage) {
+                                    onRestoreScrollListState(savedImage)
+                                } else if (smartPosition.page == sourcePage.toLong() && actualImageList.isNotEmpty()) {
+                                    snapNextTransition = true
+                                    currentPage = smartPosition.imageIndex.toInt().coerceIn(actualImageList.indices)
+                                    restoreStripImage(currentPage)
+                                    didRestore = true
+                                }
+                            }
+                            if (!didRestore && smartPosition == null) {
                                 val history = savedImage ?: historyRepo.getImagePosition(p.pid)?.takeIf { resetAt == null || it.lastVisitTime > resetAt }
                                 if (history != null) {
                                     onRestoreScrollListState(history)
@@ -718,7 +742,7 @@ internal fun IImageReaderScreen.RenderImageReader() {
                     if (resetAt != null && savedImage == null && newerText == null) {
                         suppressedChapterPosition = sourcePage to currentPage
                     }
-                    passiveImageIndex = if (smartMode && (newerText != null || savedImage?.anchor != null)) currentPage else null
+                    passiveImageIndex = if (smartMode && (newerText != null || savedImage?.anchor != null || smartPosition?.page == sourcePage.toLong())) currentPage else null
                     startFromLastPage = false
                     restoreHistoryForActiveThread = false
                     isLoadingImages = false

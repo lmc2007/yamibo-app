@@ -430,11 +430,18 @@ internal class YamiboAppSyncJournalRemote(
             validatedAtEpochMillis = nowMillis(),
             contentUpdatedAtEpochMillis = payload.heartbeatAtEpochMillis,
         )
-        val journal = LoadedAppSyncJournal(
-            remoteId = blogId.value.toString(),
-            fingerprint = expectedEnvelope.envelope.fingerprint,
-            payload = payload,
-        )
+        val journal = when (val loaded = loadJournal(candidate, payload.accountBinding)) {
+            is JournalCandidateResult.Valid -> loaded.journal
+            JournalCandidateResult.NotFound ->
+                return AppSyncJournalPublishResult.Unknown("Published journal is not visible yet")
+            is JournalCandidateResult.Retryable ->
+                return AppSyncJournalPublishResult.Unknown(loaded.reason)
+            is JournalCandidateResult.Terminal ->
+                return AppSyncJournalPublishResult.Unknown(loaded.reason)
+        }
+        if (journal.fingerprint != expectedEnvelope.envelope.fingerprint) {
+            return AppSyncJournalPublishResult.Unknown("Published journal does not match the submitted payload")
+        }
         saveJournal(candidate, journal)
         updateIndexBestEffort(payload.accountBinding, classSelection, formHash)
         return AppSyncJournalPublishResult.Verified(journal)

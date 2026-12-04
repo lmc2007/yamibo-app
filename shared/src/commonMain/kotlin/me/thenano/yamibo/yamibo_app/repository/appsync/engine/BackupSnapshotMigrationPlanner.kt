@@ -1,12 +1,24 @@
 package me.thenano.yamibo.yamibo_app.repository.appsync.engine
 
+import me.thenano.yamibo.yamibo_app.repository.rss.toSyncDraft
+import me.thenano.yamibo.yamibo_app.repository.rss.rssSyncReferenceId
+import me.thenano.yamibo.yamibo_app.repository.backup.identityForTarget
 import me.thenano.yamibo.yamibo_app.repository.appsync.withReaderAnchorFields
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncDomainId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncEntityId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKind
 import me.thenano.yamibo.yamibo_app.repository.appsync.appSyncThreadCoverOrNull
 import me.thenano.yamibo.yamibo_app.repository.appsync.isAppSyncLocalOnlySetting
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupBookMark
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupDetailNote
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteUpdates
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupReadingState
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupReadingTimeStat
 import me.thenano.yamibo.yamibo_app.repository.backup.YamiboBackupFile
+import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterSyncKey
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterSyncValue
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.draft
 import me.thenano.yamibo.yamibo_app.store.appsync.LocalSyncOperationDraft
 
 internal data class BackupSnapshotMigrationPlan(
@@ -27,10 +39,16 @@ internal class BackupSnapshotMigrationPlanner {
         val collectionSyncIds = collections.mapValues { (_, collection) ->
             requireNotNull(collection.syncId) { "Favorite collection is missing a stable sync id" }
         }
-        val items = snapshot.favorites.items.associateBy { it.localId }
         val rssSubscriptionSyncIds = snapshot.favorites.rssSubscriptions
             .associate { it.localId to it.syncId }
-        var skippedOrphanRssHistoryCount = 0
+        val rssReferenceIds = rssSubscriptionSyncIds.mapValues { (_, syncId) -> rssSyncReferenceId(syncId) }
+        val items = snapshot.favorites.items.mapNotNull { item ->
+            val targetId = if (item.targetType == "RssSearch") {
+                rssReferenceIds[item.targetId] ?: return@mapNotNull null
+            } else item.targetId
+            item.copy(targetId = targetId)
+        }.associateBy { it.localId }
+        val readingHistory = planReadingHistory(snapshot.readingState, rssSubscriptionSyncIds)
         val drafts = buildList {
             snapshot.settings.filterNot { isAppSyncLocalOnlySetting(it.key) }.forEach {
                 add(put("settings", it.key, mapOf("type" to it.type.serialName(), "value" to it.value)))
@@ -65,28 +83,12 @@ internal class BackupSnapshotMigrationPlanner {
                     ),
                 )
             }
-            snapshot.favorites.items.forEach {
+            items.values.forEach {
                 add(put("favorite.item", it.entityId(), it.fields()))
             }
-            snapshot.favorites.rssSubscriptions.forEach {
-                add(
-                    put(
-                        "rss.search-subscription",
-                        it.syncId,
-                        mapOf(
-                            "title" to it.title,
-                            "query" to it.query,
-                            "forumId" to it.forumId?.toString(),
-                            "forumName" to it.forumName,
-                            "enabled" to it.enabled.toString(),
-                            "createdAt" to it.createdAt.toString(),
-                            "updatedAt" to it.updatedAt.toString(),
-                        ),
-                    ),
-                )
-            }
+            snapshot.favorites.rssSubscriptions.forEach { add(it.toSyncDraft()) }
             snapshot.favorites.itemCategories.forEach {
-                val item = requireNotNull(items[it.itemLocalId])
+                val item = items[it.itemLocalId] ?: return@forEach
                 val categorySyncId = requireNotNull(categorySyncIds[it.categoryLocalId])
                 add(
                     relation(
@@ -100,7 +102,7 @@ internal class BackupSnapshotMigrationPlanner {
                 )
             }
             snapshot.favorites.itemCollections.forEach {
-                val item = requireNotNull(items[it.itemLocalId])
+                val item = items[it.itemLocalId] ?: return@forEach
                 val collectionSyncId = requireNotNull(collectionSyncIds[it.collectionLocalId])
                 add(
                     relation(
@@ -113,42 +115,92 @@ internal class BackupSnapshotMigrationPlanner {
                     ),
                 )
             }
-            snapshot.notes.forEach {
-                val entityId = "${it.targetType}|${it.targetId}|${it.authorId}"
-                add(
-                    put(
-                        "detail-note",
-                        entityId,
-                        mapOf(
-                            "targetType" to it.targetType,
-                            "targetId" to it.targetId.toString(),
-                            "authorId" to it.authorId.toString(),
-                            "content" to it.content,
-                            "createdAt" to it.createdAt.toString(),
-                            "updatedAt" to it.updatedAt.toString(),
-                        ),
-                    ),
-                )
+            snapshot.notes.forEach { it.toSyncDraft(rssReferenceIds::get)?.let(::add) }
+            snapshot.bookmarks.forEach { it.toSyncDraft(rssReferenceIds::get)?.let(::add) }
+            addAll(readingHistory.drafts)
+            snapshot.readingState.chapterState.forEach { chapter ->
+                val type = TargetType.entries.firstOrNull { it.name == chapter.targetType } ?: return@forEach
+                val parent = if (type == TargetType.RssSearchThread) {
+                    rssSubscriptionSyncIds[chapter.parentId] ?: return@forEach
+                } else chapter.parentId.toString()
+                add(ChapterSyncKey(type, parent, chapter.targetId).draft(if (chapter.cleared) null else ChapterSyncValue(
+                    chapter.title, chapter.read, chapter.progressPercent, chapter.lastPageIndex,
+                    chapter.totalPages, chapter.updatedAt,
+                )))
             }
-            snapshot.bookmarks.forEach {
-                add(
-                    put(
-                        "bookmark",
-                        "${it.targetType}|${it.parentId}|${it.targetId}",
-                        mapOf(
-                            "targetType" to it.targetType,
-                            "parentId" to it.parentId.toString(),
-                            "targetId" to it.targetId.toString(),
-                            "title" to it.title,
-                            "bookmarked" to it.bookmarked.toString(),
-                            "read" to it.read.toString(),
-                            "createdAt" to it.createdAt.toString(),
-                            "updatedAt" to it.updatedAt.toString(),
-                        ),
+            snapshot.readingState.readingTimeStats.forEach { add(it.toSyncDraft()) }
+            addAll(planFavoriteUpdates(snapshot.favoriteUpdates, rssReferenceIds::get))
+        }
+        return BackupSnapshotMigrationPlan(drafts, readingHistory.skippedOrphanRssHistoryCount)
+    }
+
+    fun planFavoriteUpdates(
+        updates: BackupFavoriteUpdates,
+        rssReferenceId: (Long) -> Long? = { null },
+    ): List<LocalSyncOperationDraft> = buildList {
+        updates.events.forEach { event ->
+            val it = if (event.targetType == "RssSearch") {
+                val referenceId = rssReferenceId(event.targetId) ?: return@forEach
+                val identity = event.identityForTarget(referenceId)
+                event.copy(targetId = referenceId, syncId = identity.syncId,
+                    sourceFingerprint = identity.sourceFingerprint, sourceDiscriminator = identity.sourceDiscriminator)
+            } else event
+            add(
+                put(
+                    "favorite.update-event",
+                    it.syncId,
+                    mapOf(
+                        "targetType" to it.targetType,
+                        "targetId" to it.targetId.toString(),
+                        "authorId" to (it.authorId ?: 0L).toString(),
+                        "fid" to it.fid?.toString(),
+                        "forumName" to it.forumName,
+                        "title" to it.title,
+                        "latestPostTitle" to it.latestPostTitle,
+                        "mode" to it.mode,
+                        "summary" to it.summary,
+                        "detailIds" to it.detailIds.distinct().sorted().joinToString(","),
+                        "coverUrl" to it.coverUrl,
+                        "detectedAt" to it.detectedAt.toString(),
+                        "readAt" to it.readAt?.toString(),
+                        "dismissedAt" to it.dismissedAt?.toString(),
+                        "ambiguous" to it.ambiguous.toString(),
+                        "sourceFingerprint" to it.sourceFingerprint,
+                        "sourceDiscriminator" to it.sourceDiscriminator,
                     ),
-                )
-            }
-            snapshot.readingState.threadHistory.forEach {
+                ),
+            )
+        }
+        updates.fidFilters.forEach {
+            add(
+                put(
+                    "favorite.update-fid-filter",
+                    "fid:${it.fid}",
+                    mapOf("fid" to it.fid.toString(), "enabled" to it.enabled.toString()),
+                ),
+            )
+        }
+        updates.categoryFilters.forEach {
+            add(
+                put(
+                    "favorite.update-category-filter",
+                    "category:${it.categorySyncId}",
+                    mapOf(
+                        "categorySyncId" to it.categorySyncId,
+                        "enabled" to it.enabled.toString(),
+                    ),
+                ),
+            )
+        }
+    }
+
+    fun planReadingHistory(
+        readingState: BackupReadingState,
+        rssSubscriptionSyncIds: Map<Long, String>,
+    ): BackupSnapshotMigrationPlan {
+        var skippedOrphanRssHistoryCount = 0
+        val drafts = buildList {
+            readingState.threadHistory.forEach {
                 add(
                     put(
                         "reading.thread",
@@ -180,7 +232,7 @@ internal class BackupSnapshotMigrationPlanner {
                     ),
                 )
             }
-            snapshot.readingState.imageHistory.forEach {
+            readingState.imageHistory.forEach {
                 add(
                     put(
                         "reading.image",
@@ -197,7 +249,7 @@ internal class BackupSnapshotMigrationPlanner {
                     ),
                 )
             }
-            snapshot.readingState.tagMangaHistory.forEach {
+            readingState.tagMangaHistory.forEach {
                 add(
                     put(
                         "reading.tag-manga",
@@ -218,7 +270,7 @@ internal class BackupSnapshotMigrationPlanner {
                     ),
                 )
             }
-            snapshot.readingState.tagCatalogHistory.forEach {
+            readingState.tagCatalogHistory.forEach {
                 add(
                     put(
                         "reading.tag-catalog",
@@ -247,7 +299,7 @@ internal class BackupSnapshotMigrationPlanner {
                     ),
                 )
             }
-            snapshot.readingState.rssSearchHistory.forEach {
+            readingState.rssSearchHistory.forEach {
                 val syncId = rssSubscriptionSyncIds[it.subscriptionId] ?: run {
                     skippedOrphanRssHistoryCount++
                     return@forEach
@@ -273,7 +325,7 @@ internal class BackupSnapshotMigrationPlanner {
                     ),
                 )
             }
-            snapshot.readingState.rssCatalogHistory.forEach {
+            readingState.rssCatalogHistory.forEach {
                 val syncId = rssSubscriptionSyncIds[it.subscriptionId] ?: run {
                     skippedOrphanRssHistoryCount++
                     return@forEach
@@ -303,67 +355,6 @@ internal class BackupSnapshotMigrationPlanner {
                             "firstVisibleItemOffset" to it.firstVisibleItemOffset?.toString(),
                             "lastVisitTime" to it.lastVisitTime.toString(),
                             "coverUrl" to it.coverUrl,
-                        ),
-                    ),
-                )
-            }
-            snapshot.readingState.readingTimeStats.forEach {
-                add(
-                    put(
-                        "reading.time",
-                        it.dateKey,
-                        mapOf(
-                            "dateKey" to it.dateKey,
-                            "durationMillis" to it.durationMillis.toString(),
-                            "updatedAt" to it.updatedAt.toString(),
-                        ),
-                    ),
-                )
-            }
-            snapshot.favoriteUpdates.events.forEach {
-                add(
-                    put(
-                        "favorite.update-event",
-                        it.syncId,
-                        mapOf(
-                            "targetType" to it.targetType,
-                            "targetId" to it.targetId.toString(),
-                            "authorId" to (it.authorId ?: 0L).toString(),
-                            "fid" to it.fid?.toString(),
-                            "forumName" to it.forumName,
-                            "title" to it.title,
-                            "latestPostTitle" to it.latestPostTitle,
-                            "mode" to it.mode,
-                            "summary" to it.summary,
-                            "detailIds" to it.detailIds.distinct().sorted().joinToString(","),
-                            "coverUrl" to it.coverUrl,
-                            "detectedAt" to it.detectedAt.toString(),
-                            "readAt" to it.readAt?.toString(),
-                            "dismissedAt" to it.dismissedAt?.toString(),
-                            "ambiguous" to it.ambiguous.toString(),
-                            "sourceFingerprint" to it.sourceFingerprint,
-                            "sourceDiscriminator" to it.sourceDiscriminator,
-                        ),
-                    ),
-                )
-            }
-            snapshot.favoriteUpdates.fidFilters.forEach {
-                add(
-                    put(
-                        "favorite.update-fid-filter",
-                        "fid:${it.fid}",
-                        mapOf("fid" to it.fid.toString(), "enabled" to it.enabled.toString()),
-                    ),
-                )
-            }
-            snapshot.favoriteUpdates.categoryFilters.forEach {
-                add(
-                    put(
-                        "favorite.update-category-filter",
-                        "category:${it.categorySyncId}",
-                        mapOf(
-                            "categorySyncId" to it.categorySyncId,
-                            "enabled" to it.enabled.toString(),
                         ),
                     ),
                 )
@@ -402,14 +393,6 @@ internal class BackupSnapshotMigrationPlanner {
             me.thenano.yamibo.yamibo_app.repository.backup.BackupSettingType.Enum -> "enum"
         }
 
-    private fun put(domain: String, entityId: String, fields: Map<String, String?>) =
-        LocalSyncOperationDraft(
-            domainId = SyncDomainId(domain),
-            entityId = SyncEntityId(entityId),
-            kind = SyncOperationKind.Put,
-            fields = fields,
-        )
-
     private fun relation(domain: String, entityId: String, fields: Map<String, String?>) =
         LocalSyncOperationDraft(
             domainId = SyncDomainId(domain),
@@ -418,3 +401,37 @@ internal class BackupSnapshotMigrationPlanner {
             fields = fields,
         )
 }
+
+internal fun BackupDetailNote.toSyncDraft(rssReferenceId: (Long) -> Long?): LocalSyncOperationDraft? {
+    val targetId = if (targetType == "RssSearch") rssReferenceId(this.targetId) ?: return null else this.targetId
+    return put(
+        "detail-note", "$targetType|$targetId|$authorId", mapOf(
+            "targetType" to targetType, "targetId" to targetId.toString(), "authorId" to authorId.toString(),
+            "content" to content, "createdAt" to createdAt.toString(), "updatedAt" to updatedAt.toString(),
+        ),
+    )
+}
+
+internal fun BackupBookMark.toSyncDraft(rssReferenceId: (Long) -> Long?): LocalSyncOperationDraft? {
+    val parentId = if (targetType == "RssSearchThread") rssReferenceId(this.parentId) ?: return null else this.parentId
+    return put(
+        "bookmark", "$targetType|$parentId|$targetId", mapOf(
+            "targetType" to targetType, "parentId" to parentId.toString(), "targetId" to targetId.toString(),
+            "title" to title, "bookmarked" to bookmarked.toString(), "read" to read.toString(),
+            "createdAt" to createdAt.toString(), "updatedAt" to updatedAt.toString(),
+        ),
+    )
+}
+
+internal fun BackupReadingTimeStat.toSyncDraft() = put(
+    "reading.time", dateKey, mapOf(
+        "dateKey" to dateKey, "durationMillis" to durationMillis.toString(), "updatedAt" to updatedAt.toString(),
+    ),
+)
+
+private fun put(domain: String, entityId: String, fields: Map<String, String?>) = LocalSyncOperationDraft(
+    domainId = SyncDomainId(domain),
+    entityId = SyncEntityId(entityId),
+    kind = SyncOperationKind.Put,
+    fields = fields,
+)

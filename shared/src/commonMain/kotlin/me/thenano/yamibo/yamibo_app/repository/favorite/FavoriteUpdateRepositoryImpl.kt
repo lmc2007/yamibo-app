@@ -1,4 +1,4 @@
-﻿package me.thenano.yamibo.yamibo_app.repository.favorite
+package me.thenano.yamibo.yamibo_app.repository.favorite
 
 import io.github.littlesurvival.YamiboForum
 import io.github.littlesurvival.core.YamiboResult
@@ -21,6 +21,7 @@ import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncDomainId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncEntityId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKind
 import me.thenano.yamibo.yamibo_app.repository.backup.favoriteUpdateEventIdentity
+import me.thenano.yamibo.yamibo_app.repository.rss.rssSyncReferenceId
 import me.thenano.yamibo.yamibo_app.store.appsync.LocalSyncOperationDraft
 import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
 import me.thenano.yamibo.yamibo_app.*
@@ -238,7 +239,7 @@ class FavoriteUpdateRepositoryImpl internal constructor(
     }
 
     override suspend fun getActiveEvents(): List<UpdateEvent> =
-        eventQueries.getActive().executeAsList().map { it.toModel() }
+        eventQueries.getActive().executeAsList().mapNotNull { it.toModelOrNull() }
 
     override suspend fun getActiveEventsFiltered(): List<UpdateEvent> {
         val events = getActiveEvents()
@@ -277,7 +278,7 @@ class FavoriteUpdateRepositoryImpl internal constructor(
     override suspend fun markEventRead(eventId: Long) {
         val event = eventQueries.getById(eventId).executeAsOneOrNull() ?: return
         val now = currentTimeMillis()
-        recordEventPatch(event.syncId, "readAt", now) {
+        recordEventLifecycle(event, "readAt", now) {
             eventQueries.markRead(now, eventId)
         }
     }
@@ -285,7 +286,7 @@ class FavoriteUpdateRepositoryImpl internal constructor(
     override suspend fun dismissEvent(eventId: Long) {
         val event = eventQueries.getById(eventId).executeAsOneOrNull() ?: return
         val now = currentTimeMillis()
-        recordEventPatch(event.syncId, "dismissedAt", now) {
+        recordEventLifecycle(event, "dismissedAt", now) {
             eventQueries.dismiss(now, eventId)
         }
     }
@@ -296,14 +297,7 @@ class FavoriteUpdateRepositoryImpl internal constructor(
             eventQueries.getById(it).executeAsOneOrNull()
         }
         val now = currentTimeMillis()
-        val drafts = events.map {
-            LocalSyncOperationDraft(
-                domainId = SyncDomainId(EVENT_DOMAIN),
-                entityId = SyncEntityId(it.syncId),
-                kind = SyncOperationKind.Patch,
-                fields = mapOf("dismissedAt" to now.toString()),
-            )
-        }
+        val drafts = events.mapNotNull { it.lifecycleDraft("dismissedAt", now) }
         recordBatch(drafts) {
             events.forEach { eventQueries.dismiss(now, it.id) }
         }
@@ -760,9 +754,14 @@ class FavoriteUpdateRepositoryImpl internal constructor(
         sourceDiscriminator: String? = null,
     ) {
         val authorId = item.authorId?.value?.toLong() ?: 0L
-        val identity = favoriteUpdateEventIdentity(
+        val wireTargetId = if (item.targetType == FavoriteStoreRepository.FavoriteTargetType.RssSearch) {
+            db.rssSyncReferenceId(item.targetId)
+        } else {
+            item.targetId
+        }
+        fun identityFor(targetId: Long) = favoriteUpdateEventIdentity(
             targetType = item.targetType.name,
-            targetId = item.targetId,
+            targetId = targetId,
             authorId = authorId.takeIf { it != 0L },
             mode = mode.name,
             detailIds = detailIds,
@@ -772,30 +771,13 @@ class FavoriteUpdateRepositoryImpl internal constructor(
             title = item.title,
             sourceDiscriminator = sourceDiscriminator,
         )
+        val identity = identityFor(wireTargetId ?: item.targetId)
         if (eventQueries.getBySyncId(identity.syncId).executeAsOneOrNull() != null) return
-        val fields = mapOf(
-            "targetType" to item.targetType.name,
-            "targetId" to item.targetId.toString(),
-            "authorId" to authorId.toString(),
-            "fid" to item.forumId?.value?.toString(),
-            "forumName" to item.forumName,
-            "title" to item.title,
-            "latestPostTitle" to latestPostTitle,
-            "mode" to mode.name,
-            "summary" to summary,
-            "detailIds" to detailIds.distinct().sorted().joinToString(","),
-            "coverUrl" to item.coverUrl,
-            "detectedAt" to detectedAt.toString(),
-            "ambiguous" to ambiguous.toString(),
-            "sourceFingerprint" to identity.sourceFingerprint,
-            "sourceDiscriminator" to identity.sourceDiscriminator,
-        )
-        recordMutation(
-            domain = EVENT_DOMAIN,
-            entityId = identity.syncId,
-            kind = SyncOperationKind.Put,
-            fields = fields,
-        ) {
+        // Older RSS events derived their identity from the local subscription ID.
+        if (wireTargetId != null && wireTargetId != item.targetId &&
+            eventQueries.getBySyncId(identityFor(item.targetId).syncId).executeAsOneOrNull() != null
+        ) return
+        val insert: () -> Unit = {
             eventQueries.upsertBySyncId(
                 targetType = item.targetType.name,
                 targetId = item.targetId,
@@ -817,6 +799,34 @@ class FavoriteUpdateRepositoryImpl internal constructor(
                 sourceDiscriminator = identity.sourceDiscriminator,
             )
         }
+        if (wireTargetId == null) {
+            insert()
+            return
+        }
+        val fields = mapOf(
+            "targetType" to item.targetType.name,
+            "targetId" to wireTargetId.toString(),
+            "authorId" to authorId.toString(),
+            "fid" to item.forumId?.value?.toString(),
+            "forumName" to item.forumName,
+            "title" to item.title,
+            "latestPostTitle" to latestPostTitle,
+            "mode" to mode.name,
+            "summary" to summary,
+            "detailIds" to detailIds.distinct().sorted().joinToString(","),
+            "coverUrl" to item.coverUrl,
+            "detectedAt" to detectedAt.toString(),
+            "ambiguous" to ambiguous.toString(),
+            "sourceFingerprint" to identity.sourceFingerprint,
+            "sourceDiscriminator" to identity.sourceDiscriminator,
+        )
+        recordMutation(
+            domain = EVENT_DOMAIN,
+            entityId = identity.syncId,
+            kind = SyncOperationKind.Put,
+            fields = fields,
+            mutation = insert,
+        )
     }
 
     private fun refreshFidFilters(favorites: List<FavoriteStoreRepository.FavoriteItem>) {
@@ -904,19 +914,71 @@ class FavoriteUpdateRepositoryImpl internal constructor(
         }
     }
 
-    private fun recordEventPatch(
-        syncId: String,
+    private fun FavoriteUpdateEvent.lifecycleDraft(field: String, value: Long): LocalSyncOperationDraft? {
+        val recorder = mutationRecorder ?: return null
+        val lifecycle = mapOf(field to value.toString())
+        var entityId = syncId
+        var kind = SyncOperationKind.Patch
+        var fields: Map<String, String?> = lifecycle
+        if (targetType == FavoriteStoreRepository.FavoriteTargetType.RssSearch.name) {
+            val wireTargetId = db.rssSyncReferenceId(targetId) ?: return null
+            val details = detailIds.csvLongs().distinct().sorted()
+            val identity = favoriteUpdateEventIdentity(
+                targetType = targetType,
+                targetId = wireTargetId,
+                authorId = authorId,
+                mode = mode,
+                detailIds = details,
+                ambiguous = ambiguous != 0L,
+                detectedAt = detectedAt,
+                summary = summary,
+                title = title,
+                sourceDiscriminator = sourceDiscriminator,
+            )
+            entityId = identity.syncId
+            // A patch alone cannot materialize an event that has only existed under the legacy ID.
+            if (db.appSyncOperationQueries.getResolvedEntitiesByDomainAndEntity(EVENT_DOMAIN, entityId)
+                    .executeAsList().isEmpty()
+            ) {
+                kind = SyncOperationKind.Put
+                fields = mapOf(
+                    "targetType" to targetType,
+                    "targetId" to wireTargetId.toString(),
+                    "authorId" to (authorId ?: 0L).toString(),
+                    "fid" to fid?.toString(),
+                    "forumName" to forumName,
+                    "title" to title,
+                    "latestPostTitle" to latestPostTitle,
+                    "mode" to mode,
+                    "summary" to summary,
+                    "detailIds" to details.joinToString(","),
+                    "coverUrl" to coverUrl,
+                    "detectedAt" to detectedAt.toString(),
+                    "ambiguous" to (ambiguous != 0L).toString(),
+                    "sourceFingerprint" to identity.sourceFingerprint,
+                    "sourceDiscriminator" to identity.sourceDiscriminator,
+                ) + listOfNotNull(
+                    readAt?.let { "readAt" to it.toString() },
+                    dismissedAt?.let { "dismissedAt" to it.toString() },
+                ).toMap() + lifecycle
+            }
+        }
+        return LocalSyncOperationDraft(
+            domainId = SyncDomainId(EVENT_DOMAIN),
+            entityId = SyncEntityId(entityId),
+            entityGeneration = recorder.currentGeneration(EVENT_DOMAIN, entityId, recreate = false),
+            kind = kind,
+            fields = fields,
+        )
+    }
+
+    private fun recordEventLifecycle(
+        event: FavoriteUpdateEvent,
         field: String,
         value: Long,
         mutation: () -> Unit,
     ) {
-        recordMutation(
-            domain = EVENT_DOMAIN,
-            entityId = syncId,
-            kind = SyncOperationKind.Patch,
-            fields = mapOf(field to value.toString()),
-            mutation = mutation,
-        )
+        recordBatch(listOfNotNull(event.lifecycleDraft(field, value)), mutation)
     }
 
     private fun recordFilterChoice(
@@ -951,7 +1013,10 @@ class FavoriteUpdateRepositoryImpl internal constructor(
         if (recorder == null) {
             mutation()
         } else {
-            recorder.record(domain, entityId, kind, fields) { mutation() }
+            recorder.record(
+                domain, entityId, kind, fields,
+                entityGeneration = recorder.currentGeneration(domain, entityId, recreate = kind == SyncOperationKind.Put),
+            ) { mutation() }
         }
     }
 
@@ -1040,8 +1105,9 @@ class FavoriteUpdateRepositoryImpl internal constructor(
         RunStatus.CANCELED -> RunState.Idle
     }
 
-    private fun FavoriteUpdateEvent.toModel(): UpdateEvent =
-        UpdateEvent(
+    private fun FavoriteUpdateEvent.toModelOrNull(): UpdateEvent? {
+        val targetMode = TargetMode.entries.firstOrNull { it.name == mode } ?: return null
+        return UpdateEvent(
             id = id,
             targetType = FavoriteStoreRepository.FavoriteTargetType.fromStorage(targetType),
             targetId = targetId,
@@ -1050,7 +1116,7 @@ class FavoriteUpdateRepositoryImpl internal constructor(
             forumName = forumName,
             title = title,
             latestPostTitle = latestPostTitle,
-            mode = TargetMode.valueOf(mode),
+            mode = targetMode,
             summary = summary,
             detailIds = detailIds.csvLongs(),
             coverUrl = coverUrl,
@@ -1059,6 +1125,8 @@ class FavoriteUpdateRepositoryImpl internal constructor(
             dismissedAt = dismissedAt,
             ambiguous = ambiguous == 1L,
         )
+
+    }
 
     private fun FavoriteUpdateFidFilter.toModel(): FidFilter =
         FidFilter(

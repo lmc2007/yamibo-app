@@ -15,6 +15,26 @@
 - Checkpoint 限制操作歷史的長期成長，並保留安全復原基準。
 - 雲端載入、解析或驗證失敗時，不得修改或刪除本機設定。
 
+## 跨設備偏好與閱讀狀態
+
+論壇 Blog 與網盤使用同一份 AppSync 資料模型。兩個後端各自保有同步資料及版本歷史。
+
+| 項目 | 交換的資料 |
+|---|---|
+| 一般設定 | 已設定的介面、閱讀器、收藏與提醒偏好。已開啟的設定會收到同步更新。 |
+| 閱讀模式 | 各板塊的開啟方式、各帖子及作者範圍的漫畫模式、各標籤與 RSS 訂閱的長條模式。 |
+| 章節狀態 | 論壇小說、標籤漫畫與 RSS 章節的位置、已讀、未讀和清除狀態。已抓取的 RSS 結果依同一份狀態顯示。 |
+| Smart Comic | 板塊中的章節位置、完讀狀態、重設與續讀。 |
+
+一般備份也會保存目前論壇帳號的 Smart Comic 進度。還原時只接受同一帳號且比本機更新的位置或重設紀錄。
+| 封面 | 手動選擇的 HTTP(S) 封面與動態封面偏好。 |
+
+RSS 訂閱使用正規化查詢和板塊組成的識別碼。本機資料庫編號只用於設備上的查詢。收藏與其分類關聯、訂閱筆記、章節書籤和收藏更新紀錄會把穩定識別碼編成負數，以沿用既有同步格式。接收端以該值查找本機訂閱，舊同步紀錄的正數編號無法用於跨裝置辨識。備份檔則在同一檔案內對照訂閱表，找不到訂閱的關聯紀錄會略過。從收藏移除最後一個 RSS 收藏而刪除訂閱時，同步也會記錄訂閱刪除。新設備加入時，舊版偏好只填入雲端未出現的項目，已刪除的紀錄也算已出現。
+
+新版的覆蓋還原會同步新增、更新和刪除 RSS 訂閱。超過 20 項的單次 RSS 刪除批次帶有使用者確認欄位，接收設備需升級才能套用該批次。
+
+裝置層的登入憑證、同步後端、備份目錄、匯入字型、離線檔案、快取及通知執行紀錄由各設備保管。舊客戶端可讀取共用操作格式。舊版的強制推送會清除其快照未收錄的雲端項目，混用版本的帳戶應在所有設備升級後再操作強制推送。
+
 ## 正式版 Namespace
 
 正式版使用版本化的 `v1` namespace。Blog title 與 class name 只負責 discovery
@@ -428,11 +448,11 @@ identity、sequence allocation 與 migration outbox 在同一 transaction 完成
 ### Join
 
 只要有一個有效 Checkpoint 或 validated Journal operation，新的、重設的或需要 rebootstrap
-的 installation 走 Join。Join 以雲端為 authoritative：本機 legacy 值不做 semantic overlap
-比較、不進 outbox，也不覆蓋雲端。系統先將完整 pre-join portable snapshot 壓縮保存到
-`AppSyncBootstrapRollback`，附帶 account binding、database generation 與建立時間；再以單一
-transaction 採用 cloud projection、causal coverage、checkpoint metadata、新 replica epoch
-與 `Active` state。
+的 installation 走 Join。第一次加入時，雲端已有的設定值和刪除紀錄優先。雲端未收錄的本機設定
+可以進入 Migration outbox。已綁定同一帳號的設備重新加入時，新增支援的偏好只會在本機既有同步
+狀態和雲端都沒有該鍵時遷移。系統將 pre-join portable snapshot 壓縮保存到
+`AppSyncBootstrapRollback`，附帶 account binding、database generation 與建立時間，再採用
+cloud projection、causal coverage、checkpoint metadata、新 replica epoch 與 `Active` state。
 
 若 materialization 或 transaction 失敗，projection、causal metadata、outbox lifecycle 與
 installation identity 一起 rollback。已保存的 rollback snapshot供診斷與未來復原使用，
@@ -450,7 +470,7 @@ pending `UserAction` operations 保留並與 cloud operations 進 deterministic 
 - admission 決策完成前不得建立或上傳 migration operations。
 - 雲端載入失敗不得清除、覆蓋或刪除本機設定。
 - 幾乎空白的新設備不得被視為「最新完整狀態」。
-- Join 的 legacy local data 只能進 rollback snapshot，不能轉成 migration operations。
+- Join 時雲端已有的設定及其刪除紀錄優先於本機快照。
 - Force Pull 或 Force Push 成功時，資料 transaction 與 durable `Active` transition 必須一致。
 
 ## 閱讀歷史刪除與重建

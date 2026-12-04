@@ -113,6 +113,7 @@ internal interface AppSyncOperationStore {
         appliedAtEpochMillis: Long,
         domainMutation: (OperationReductionResult) -> Unit,
     )
+    /** [afterIdentityInstalled] runs in the bootstrap transaction with the new identity and coverage. */
     fun completeBootstrap(
         accountBinding: SyncAccountBinding,
         result: OperationReductionResult,
@@ -121,6 +122,7 @@ internal interface AppSyncOperationStore {
         appliedAtEpochMillis: Long,
         rotateDeviceEpoch: Boolean,
         checkpoint: AppSyncVerifiedCheckpoint?,
+        afterIdentityInstalled: () -> Unit = {},
         domainMutation: (OperationReductionResult) -> Unit,
     )
     fun isApplied(operationId: SyncOperationId): Boolean

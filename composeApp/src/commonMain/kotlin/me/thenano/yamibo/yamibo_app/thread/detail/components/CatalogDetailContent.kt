@@ -117,9 +117,9 @@ fun CatalogDetailContent(
         items(tagPage.threadSummaries, key = { it.tid.value }) { thread ->
             val threadId = thread.tid.value.toLong()
             val chapterState = chapterStates[threadId]
-            val read = threadId in readThreadIds ||
-                chapterState?.read == true ||
-                (historyThreadId == threadId && historyThreadCompleted)
+            val read = chapterState?.read ?: (
+                threadId in readThreadIds || (historyThreadId == threadId && historyThreadCompleted)
+            )
             val threadProgressText = if (isMangaMode) {
                 when {
                     read -> null

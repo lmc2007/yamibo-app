@@ -31,13 +31,9 @@ internal class SwitchableAppSyncJournalRemote(
 ) : AppSyncSegmentedJournalRemote, AppSyncLegacyRecoveryRemote {
 
     private val delegate: AppSyncJournalRemote
-        get() {
-            val panCloud = panCloudRemoteProvider()
-            return if (backendProvider() == AppSyncBackend.PAN_CLOUD && panCloud != null) {
-                panCloud
-            } else {
-                forumRemote
-            }
+        get() = when (backendProvider()) {
+            AppSyncBackend.FORUM -> forumRemote
+            AppSyncBackend.PAN_CLOUD -> panCloudRemoteProvider() ?: UnattachedPanCloudRemote
         }
 
     override suspend fun loadJournals(
@@ -119,4 +115,29 @@ internal class SwitchableAppSyncJournalRemote(
             formHash,
         )
     }
+}
+
+private object UnattachedPanCloudRemote : AppSyncJournalRemote {
+    private const val NOT_READY = "PanCloud synchronization backend is still initializing"
+
+    override suspend fun loadJournals(
+        accountBinding: SyncAccountBinding,
+        forceDiscovery: Boolean,
+    ): AppSyncJournalLoadResult = AppSyncJournalLoadResult.RetryableFailure(NOT_READY)
+
+    override suspend fun publishOwnJournal(
+        payload: AppSyncJournalPayload,
+        expectedFingerprint: String?,
+        formHash: FormHash,
+    ): AppSyncJournalPublishResult = AppSyncJournalPublishResult.Unknown(NOT_READY)
+
+    override suspend fun publishCheckpoint(
+        payload: AppSyncCheckpointPayload,
+        formHash: FormHash,
+    ): AppSyncCheckpointPublishResult = AppSyncCheckpointPublishResult.Unknown(NOT_READY)
+
+    override suspend fun deleteAllVerifiedSyncData(
+        accountBinding: SyncAccountBinding,
+        formHash: FormHash,
+    ): AppSyncCloudResetResult = AppSyncCloudResetResult.RetryableFailure(NOT_READY)
 }

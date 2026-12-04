@@ -1,8 +1,10 @@
 package me.thenano.yamibo.yamibo_app.repository.appsync.domain
 
+import me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncBulkDeleteProofFields
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncDomainId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperation
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKind
+import me.thenano.yamibo.yamibo_app.repository.FavoriteUpdateRepository.TargetMode
 import me.thenano.yamibo.yamibo_app.repository.backup.favoriteUpdateEventIdentity
 import me.thenano.yamibo.yamibo_app.repository.rss.normalizeRssSearchKeyword
 import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
@@ -249,7 +251,11 @@ internal class SyncDomainRegistry(
                 allowedFieldsByKind = mapOf(
                     SyncOperationKind.Put to putFields,
                     SyncOperationKind.Patch to patchFields,
-                    SyncOperationKind.Delete to emptySet(),
+                    SyncOperationKind.Delete to setOf(
+                        AppSyncBulkDeleteProofFields.SCOPE,
+                        AppSyncBulkDeleteProofFields.COUNT,
+                        AppSyncBulkDeleteProofFields.EXPIRES_AT,
+                    ),
                 ),
                 semanticValidator = { operation ->
                     runCatching {
@@ -337,6 +343,8 @@ internal class SyncDomainRegistry(
 
         private fun validateFavoriteUpdateEvent(operation: SyncOperation): String? = runCatching {
             fun required(name: String) = requireNotNull(operation.fields[name])
+            val mode = required("mode")
+            require(TargetMode.entries.any { it.name == mode }) { "Unknown FavoriteUpdate mode" }
             val detailIds = required("detailIds").split(",")
                 .filter(String::isNotBlank)
                 .map(String::toLong)
@@ -344,7 +352,7 @@ internal class SyncDomainRegistry(
                 targetType = required("targetType"),
                 targetId = required("targetId").toLong(),
                 authorId = required("authorId").toLong().takeIf { it != 0L },
-                mode = required("mode"),
+                mode = mode,
                 detailIds = detailIds,
                 ambiguous = required("ambiguous").toBooleanStrict(),
                 detectedAt = required("detectedAt").toLong(),

@@ -37,9 +37,9 @@ internal sealed interface AppSyncPortableEntityResult {
 /**
  * The single source of truth for AppSync and backup portability decisions.
  *
- * Settings use normalized suffix matching because historical registries used both dotted and
- * prefixed keys. Unknown settings remain portable so adding a normal preference does not require
- * a release-time allow-list update. Known device-local/cache entries are fail-closed.
+ * Historical exclusions recognize normalized suffixes. New exclusions identify the actual storage
+ * keys or a specific key family. Unknown settings remain portable so adding a normal preference
+ * does not require a release-time allow-list update.
  */
 internal object AppSyncPortabilityPolicy {
     const val MAX_SANITIZED_ENTITY_BYTES: Int = 256 * 1024
@@ -64,6 +64,39 @@ internal object AppSyncPortabilityPolicy {
         local("pancloudpassword"),
     )
 
+    private val exactSettingDeclarations = listOf(
+        // Changing the backend requires resetting the installation through AppSyncService.
+        local("appsettings.appsyncbackend"),
+        local("appsync.backend"),
+        // These settings retain their existing backup eligibility.
+        local("appsettings.pancloudfolderid", includeInLocalBackup = true),
+        local("appsettings.pancloudusername", includeInLocalBackup = true),
+        local("appsettings.backuptocloudenabled", includeInLocalBackup = true),
+        local("appsettings.appupdatepreferredsourceindex", includeInLocalBackup = true),
+        local("appsettings.signinlaunchreminderdismisseddate", includeInLocalBackup = true),
+        local("appsettings.appfontid", includeInLocalBackup = true),
+        local("novelreadersettings.readerfontid", includeInLocalBackup = true),
+        local("novelreadersettings.forumreadingmode", includeInLocalBackup = true),
+        local("appsync.cloudblog.name", includeInLocalBackup = true),
+        local("appsync.cloudblog.id", includeInLocalBackup = true),
+        local("appsync.cloudblog.classid", includeInLocalBackup = true),
+        local("appsync.cloudblog.cloudupdatedat", includeInLocalBackup = true),
+        local("appsync.cloudblog.validatedat", includeInLocalBackup = true),
+        local("appsync.cloudblog.schemaversion", includeInLocalBackup = true),
+        local("appsync.cloudblog.fingerprint", includeInLocalBackup = true),
+        cache("server_notice.latest_524.v1", includeInLocalBackup = true),
+        // Direct keys are not exported by the backup registries. Reject explicit imports of
+        // the database identity, deletion switch, local font paths, and migration-only blob.
+        local("appsync.database_generation"),
+        local("appsync.journal_retirement_delete_enabled"),
+        local("font_repository.loaded_fonts"),
+        local("imagereadermodeoverrides.v1"),
+        local("imagereadermodeoverrides.split_migrated"),
+    ).associateBy { it.canonicalSuffix }
+
+    private val notificationRuntimeKey =
+        Regex("""message_notifications\.runtime\.-?[0-9]+\.(delivery_date|delivery_count|muted_date)""")
+
     val fieldDeclarations: List<AppSyncFieldPortability> = listOf(
         AppSyncFieldPortability(
             domain = "reading.thread",
@@ -75,6 +108,11 @@ internal object AppSyncPortabilityPolicy {
     )
 
     fun setting(key: String): AppSyncSettingPortability? {
+        val lowerKey = key.lowercase()
+        exactSettingDeclarations[lowerKey]?.let { return it }
+        if (notificationRuntimeKey.matches(lowerKey)) {
+            return local(lowerKey, includeInLocalBackup = true)
+        }
         val normalized = normalizeSettingKey(key)
         return settingDeclarations.firstOrNull { normalized.endsWith(it.canonicalSuffix) }
     }
@@ -152,16 +190,16 @@ internal object AppSyncPortabilityPolicy {
         else -> 64 * 1024
     }
 
-    private fun local(suffix: String) = AppSyncSettingPortability(
+    private fun local(suffix: String, includeInLocalBackup: Boolean = false) = AppSyncSettingPortability(
         canonicalSuffix = suffix,
         portability = AppSyncPortability.DeviceLocal,
-        includeInLocalBackup = false,
+        includeInLocalBackup = includeInLocalBackup,
     )
 
-    private fun cache(suffix: String) = AppSyncSettingPortability(
+    private fun cache(suffix: String, includeInLocalBackup: Boolean = false) = AppSyncSettingPortability(
         canonicalSuffix = suffix,
         portability = AppSyncPortability.Cache,
-        includeInLocalBackup = false,
+        includeInLocalBackup = includeInLocalBackup,
     )
 }
 

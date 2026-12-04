@@ -44,6 +44,10 @@ class IOSSettingsStore : SettingsStore {
         defaults.removeObjectForKey(key)
     }
 
+    override fun keysWithPrefix(prefix: String): Set<String> =
+        defaults.dictionaryRepresentation().keys.filterIsInstance<String>()
+            .filterTo(linkedSetOf()) { it.startsWith(prefix) }
+
     override fun hasKey(key: String): Boolean {
         return defaults.objectForKey(key) != null
     }

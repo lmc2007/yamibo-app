@@ -191,12 +191,26 @@ enum class AppLanguage(val label: String, val languageTag: String) {
 
 enum class ForumReadingMode { SmartComic, Novel, Forum }
 
+internal const val FORUM_READING_MODE_SETTING_PREFIX = "appsettings.forumReadingMode."
+
+internal fun enumerateForumReadingModes(store: SettingsStore): Map<String, String> =
+    store.keysWithPrefix(FORUM_READING_MODE_SETTING_PREFIX).mapNotNull { key ->
+        val forumId = key.removePrefix(FORUM_READING_MODE_SETTING_PREFIX).toIntOrNull()
+        val value = store.getString(key, "")
+        // Export the persisted name so an older client can carry modes it cannot display.
+        if (forumId != null && forumId > 0 && value.isNotBlank()) {
+            key to value
+        } else {
+            null
+        }
+    }.toMap()
+
 class AppSettingsRepository(store: SettingsStore) : SettingsRegistry(store, prefix = "appsettings") {
     private val forumModes = mutableMapOf<ForumId, EnumSetting<ForumReadingMode>>()
 
     fun forumReadingMode(fid: ForumId): EnumSetting<ForumReadingMode> = forumModes.getOrPut(fid) {
         val default = if (YamiboForum.isNovelForum(fid)) ForumReadingMode.Novel else ForumReadingMode.Forum
-        EnumSetting("Forum reading mode", "", default, "appsettings.forumReadingMode.${fid.value}", store,
+        EnumSetting("Forum reading mode", "", default, "$FORUM_READING_MODE_SETTING_PREFIX${fid.value}", store,
             ForumReadingMode.entries.toTypedArray())
     }
 

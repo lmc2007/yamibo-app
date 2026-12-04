@@ -4,10 +4,11 @@ import me.thenano.yamibo.yamibo_app.Database
 import me.thenano.yamibo.yamibo_app.repository.DetailNoteRepository
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncMutationRecorder
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKind
+import me.thenano.yamibo.yamibo_app.repository.rss.rssSyncReferenceId
 import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
 
 class DetailNoteRepositoryImpl internal constructor(
-    db: Database,
+    private val db: Database,
     private val mutationRecorder: AppSyncMutationRecorder? = null,
 ) : DetailNoteRepository {
     private val queries = db.detailNoteQueries
@@ -45,7 +46,15 @@ class DetailNoteRepositoryImpl internal constructor(
         val now = currentTimeMillis()
         val existing = getNote(targetType, targetId, authorId)
         val createdAt = existing?.createdAt ?: now
-        val mutation = {
+        mutate(
+            targetType = targetType,
+            targetId = targetId,
+            authorId = authorId,
+            kind = if (existing == null) SyncOperationKind.Put else SyncOperationKind.Patch,
+            content = normalizedContent,
+            createdAt = createdAt,
+            updatedAt = now,
+        ) {
             queries.upsert(
                 targetType = targetType.name,
                 targetId = targetId,
@@ -55,19 +64,6 @@ class DetailNoteRepositoryImpl internal constructor(
                 updatedAt = now,
             )
         }
-        mutationRecorder?.record(
-            domain = DOMAIN,
-            entityId = entityId(targetType, targetId, authorId),
-            kind = if (existing == null) SyncOperationKind.Put else SyncOperationKind.Patch,
-            fields = mapOf(
-                "targetType" to targetType.name,
-                "targetId" to targetId.toString(),
-                "authorId" to authorId.toString(),
-                "content" to normalizedContent,
-                "createdAt" to createdAt.toString(),
-                "updatedAt" to now.toString(),
-            ),
-        ) { mutation() } ?: mutation.takeIf { mutationRecorder == null }?.invoke()
     }
 
     override suspend fun deleteNote(
@@ -76,29 +72,55 @@ class DetailNoteRepositoryImpl internal constructor(
         authorId: Long,
     ) {
         val existing = getNote(targetType, targetId, authorId) ?: return
-        val mutation = {
+        mutate(
+            targetType = targetType,
+            targetId = targetId,
+            authorId = authorId,
+            kind = SyncOperationKind.Delete,
+            content = existing.content,
+            createdAt = existing.createdAt,
+            updatedAt = currentTimeMillis(),
+        ) {
             queries.deleteByTarget(targetType.name, targetId, authorId)
         }
-        mutationRecorder?.record(
-            domain = DOMAIN,
-            entityId = entityId(targetType, targetId, authorId),
-            kind = SyncOperationKind.Delete,
-            fields = mapOf(
-                "targetType" to targetType.name,
-                "targetId" to targetId.toString(),
-                "authorId" to authorId.toString(),
-                "content" to existing.content,
-                "createdAt" to existing.createdAt.toString(),
-                "updatedAt" to currentTimeMillis().toString(),
-            ),
-        ) { mutation() } ?: mutation.takeIf { mutationRecorder == null }?.invoke()
     }
 
-    private fun entityId(
+    private fun mutate(
         targetType: DetailNoteRepository.TargetType,
         targetId: Long,
         authorId: Long,
-    ): String = "${targetType.name}|$targetId|$authorId"
+        kind: SyncOperationKind,
+        content: String,
+        createdAt: Long,
+        updatedAt: Long,
+        mutation: () -> Unit,
+    ) {
+        val wireTargetId = if (targetType == DetailNoteRepository.TargetType.RssSearch) {
+            db.rssSyncReferenceId(targetId)
+        } else {
+            targetId
+        }
+        val recorder = mutationRecorder
+        if (wireTargetId == null || recorder == null) {
+            mutation()
+            return
+        }
+        val entityId = "${targetType.name}|$wireTargetId|$authorId"
+        recorder.record(
+            domain = DOMAIN,
+            entityId = entityId,
+            kind = kind,
+            fields = mapOf(
+                "targetType" to targetType.name,
+                "targetId" to wireTargetId.toString(),
+                "authorId" to authorId.toString(),
+                "content" to content,
+                "createdAt" to createdAt.toString(),
+                "updatedAt" to updatedAt.toString(),
+            ),
+            entityGeneration = recorder.currentGeneration(DOMAIN, entityId, recreate = kind == SyncOperationKind.Put),
+        ) { mutation() }
+    }
 
     private companion object {
         const val DOMAIN = "detail-note"

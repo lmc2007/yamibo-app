@@ -45,6 +45,9 @@ kotlin {
             implementation(libs.kotlin.test)
             implementation(libs.ktor.client.mock)
         }
+        androidUnitTest.dependencies {
+            implementation("app.cash.sqldelight:sqlite-driver:${libs.versions.sqldelight.get()}")
+        }
     }
 }
 

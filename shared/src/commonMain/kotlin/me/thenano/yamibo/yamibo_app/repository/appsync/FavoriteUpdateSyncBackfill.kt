@@ -3,6 +3,8 @@ package me.thenano.yamibo.yamibo_app.repository.appsync
 import me.thenano.yamibo.yamibo_app.Database
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncIdentityGenerator
 import me.thenano.yamibo.yamibo_app.repository.backup.favoriteUpdateEventIdentity
+import me.thenano.yamibo.yamibo_app.repository.rss.localRssSubscriptionId
+import me.thenano.yamibo.yamibo_app.repository.rss.rssSyncReferenceId
 
 internal fun backfillLocalFavoriteData(db: Database) {
     // These identities are also needed by local favorite filters and backups.
@@ -36,13 +38,17 @@ private fun backfillFavoriteUpdateSyncState(db: Database) {
     val eventQueries = db.favoriteUpdateEventQueries
     val existingBySyncId = linkedMapOf<String, Long>()
     eventQueries.getAll().executeAsList()
-        .sortedBy { it.id }
-        .forEach { event ->
+        .mapNotNull { storedEvent ->
+            val event = if (storedEvent.targetType == "RssSearch" && storedEvent.targetId < 0) {
+                val localId = db.localRssSubscriptionId(storedEvent.targetId) ?: return@mapNotNull null
+                eventQueries.setTargetId(localId, storedEvent.syncId)
+                storedEvent.copy(targetId = localId)
+            } else storedEvent
             val detailIds = event.detailIds.orEmpty().split(",")
                 .mapNotNull { it.trim().toLongOrNull() }
-            val identity = favoriteUpdateEventIdentity(
+            fun identityFor(targetId: Long) = favoriteUpdateEventIdentity(
                 targetType = event.targetType,
-                targetId = event.targetId,
+                targetId = targetId,
                 authorId = event.authorId,
                 mode = event.mode,
                 detailIds = detailIds,
@@ -52,15 +58,28 @@ private fun backfillFavoriteUpdateSyncState(db: Database) {
                 title = event.title,
                 sourceDiscriminator = event.sourceDiscriminator,
             )
-            val syncId = event.syncId.ifBlank { identity.syncId }
-            val fingerprint = event.sourceFingerprint.ifBlank { identity.sourceFingerprint }
-            val discriminator = event.sourceDiscriminator.ifBlank { identity.sourceDiscriminator }
-            require(syncId == identity.syncId && fingerprint == identity.sourceFingerprint) {
-                "FavoriteUpdate identity does not match its canonical source"
-            }
+            val legacyIdentity = identityFor(event.targetId)
+            val identity = if (event.targetType == "RssSearch") {
+                val referenceId = db.rssSyncReferenceId(event.targetId) ?: return@mapNotNull null
+                identityFor(referenceId)
+            } else legacyIdentity
+            val storedIdentityIsValid = event.syncId.isBlank() ||
+                (event.syncId == identity.syncId && event.sourceFingerprint == identity.sourceFingerprint) ||
+                (event.syncId == legacyIdentity.syncId && event.sourceFingerprint == legacyIdentity.sourceFingerprint)
+            require(storedIdentityIsValid) { "FavoriteUpdate identity does not match its canonical source" }
+            event to identity
+        }
+        // Keep existing canonical rows to avoid a transient unique-key collision during migration.
+        .sortedWith(compareBy({ (event, identity) -> event.syncId != identity.syncId }, { it.first.id }))
+        .forEach { (event, identity) ->
+            val syncId = identity.syncId
             val existingId = existingBySyncId[syncId]
             if (existingId == null) {
-                eventQueries.setIdentity(syncId, fingerprint, discriminator, event.id)
+                if (event.syncId != syncId || event.sourceFingerprint != identity.sourceFingerprint ||
+                    event.sourceDiscriminator != identity.sourceDiscriminator
+                ) {
+                    eventQueries.setIdentity(syncId, identity.sourceFingerprint, identity.sourceDiscriminator, event.id)
+                }
                 existingBySyncId[syncId] = event.id
             } else {
                 val existing = eventQueries.getById(existingId).executeAsOne()

@@ -28,8 +28,7 @@ class IntSetting(
             newValue - (newValue % interval) // snap to interval, a simple implementation
         } else newValue
         
-        saveToStore(steppedValue)
-        flow.value = steppedValue
+        persistValue(steppedValue)
         return true
     }
 }
@@ -60,8 +59,7 @@ class FloatSetting(
             (newValue / interval).roundToInt() * interval
         } else newValue
         
-        saveToStore(steppedValue)
-        flow.value = steppedValue
+        persistValue(steppedValue)
         return true
     }
 }
@@ -82,7 +80,7 @@ class BoolSetting(
 
     @Suppress("unused")
     fun toggle() {
-        setValue(!flow.value)
+        setValue(!getValue())
     }
 }
 

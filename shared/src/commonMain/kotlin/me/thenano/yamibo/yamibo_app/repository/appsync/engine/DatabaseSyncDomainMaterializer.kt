@@ -3,10 +3,19 @@ package me.thenano.yamibo.yamibo_app.repository.appsync.engine
 import me.thenano.yamibo.yamibo_app.repository.storeImagePositionDetail
 import me.thenano.yamibo.yamibo_app.repository.storeTextPositionDetail
 import me.thenano.yamibo.yamibo_app.Database
+import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteStoreRevision
 import me.thenano.yamibo.yamibo_app.repository.appsync.isAppSyncLocalOnlySetting
+import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncScalarSettingsProjection
 import me.thenano.yamibo.yamibo_app.repository.appsync.appSyncThreadCoverOrNull
 import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
+import me.thenano.yamibo.yamibo_app.repository.rss.localRssSubscriptionId
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.CHAPTER_SETTING_PREFIX
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterSyncKey
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.projectChapterSetting
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.projectRssChapterSettings
 import me.thenano.yamibo.yamibo_app.store.settings.SettingsStore
+import me.thenano.yamibo.yamibo_app.repository.forum.deleteSmartComicSyncPosition
+import me.thenano.yamibo.yamibo_app.repository.forum.projectSmartComicSyncPosition
 
 internal class DatabaseSyncDomainMaterializer(
     private val db: Database,
@@ -41,10 +50,10 @@ internal class DatabaseSyncDomainMaterializer(
     override fun reconcileProjections() {
         db.appSyncOperationQueries.getKnownSyncSettingKeys()
             .executeAsList()
-            .filterNot(::isAppSyncLocalOnlySetting)
+            .filterNot { it.startsWith(CHAPTER_SETTING_PREFIX) || isAppSyncLocalOnlySetting(it) }
             .forEach(settingsStore::remove)
         db.appSyncOperationQueries.getSyncSettingValues().executeAsList()
-            .filterNot { isAppSyncLocalOnlySetting(it.settingKey) }
+            .filterNot { it.settingKey.startsWith(CHAPTER_SETTING_PREFIX) || isAppSyncLocalOnlySetting(it.settingKey) }
             .forEach { setting ->
             when (setting.type) {
                 "int" -> setting.settingValue?.toIntOrNull()?.let {
@@ -61,6 +70,7 @@ internal class DatabaseSyncDomainMaterializer(
                 }
             }
         }
+        AppSyncScalarSettingsProjection.notifyChanged()
         db.favoriteUpdateFidChoiceQueries.getAll().executeAsList().forEach { choice ->
             db.favoriteUpdateFidFilterQueries.setEnabled(
                 choice.enabled,
@@ -78,6 +88,7 @@ internal class DatabaseSyncDomainMaterializer(
                 category.id,
             )
         }
+        FavoriteStoreRevision.notifyChanged()
     }
 
     override fun clearSyncableData() {
@@ -92,6 +103,7 @@ internal class DatabaseSyncDomainMaterializer(
         clearRssSearchSubscriptions()
         db.detailNoteQueries.deleteAll()
         db.localBookMarkQueries.deleteAll()
+        db.localChapterStateQueries.deleteAll()
         db.readingHistoryQueries.deleteAll()
         db.imageReadingHistoryQueries.deleteAll()
         db.mangaTagReadingHistoryQueries.deleteAll()
@@ -124,13 +136,21 @@ internal class DatabaseSyncDomainMaterializer(
             db.appSyncOperationQueries.deleteSyncSettingValue(entity.key.entityId.value)
             return
         }
+        val chapterKey = ChapterSyncKey.parse(entity.key.entityId.value)
         db.appSyncOperationQueries.recordKnownSyncSettingKey(entity.key.entityId.value)
         if (entity.tombstone != null) {
+            deleteSmartComicSyncPosition(db, entity.key.entityId.value, entity.tombstone.accountBinding)
             db.appSyncOperationQueries.deleteSyncSettingValue(entity.key.entityId.value)
+            chapterKey?.parentId(db)?.let { projectChapterSetting(db, chapterKey, it, null, entity.tombstone.createdAtEpochMillis) }
             return
         }
         val winner = entity.fields.values.maxByOrNull { it.operation.operationId } ?: return
         val fields = entity.values()
+        if (fields["type"] == "string") {
+            entity.fields["value"]?.operation?.accountBinding?.let { binding ->
+                projectSmartComicSyncPosition(db, entity.key.entityId.value, fields["value"], binding)
+            }
+        }
         db.appSyncOperationQueries.upsertSyncSettingValue(
             settingKey = entity.key.entityId.value,
             type = fields.require("type"),
@@ -138,6 +158,9 @@ internal class DatabaseSyncDomainMaterializer(
             winnerOperationId = winner.operation.operationId.value,
             updatedAtEpochMillis = winner.operation.createdAtEpochMillis,
         )
+        if (fields["type"] == "string") {
+            chapterKey?.parentId(db)?.let { projectChapterSetting(db, chapterKey, it, fields["value"], winner.operation.createdAtEpochMillis) }
+        }
     }
 
     private fun applyFavoriteCategory(entity: ResolvedSyncEntity) {
@@ -205,7 +228,8 @@ internal class DatabaseSyncDomainMaterializer(
         val fields = entity.values()
         val identity = entity.key.entityId.value.parts(3)
         val targetType = fields["targetType"] ?: identity[0]
-        val targetId = fields["targetId"]?.toLongOrNull() ?: identity[1].toLong()
+        val wireTargetId = fields["targetId"]?.toLongOrNull() ?: identity[1].toLong()
+        val targetId = localReferenceId(targetType, wireTargetId) ?: return
         val authorId = fields["authorId"]?.toLongOrNull() ?: identity[2].toLong()
         val existing = queries.findByTarget(targetType, targetId, authorId).executeAsOneOrNull()
         if (entity.tombstone != null) {
@@ -246,17 +270,24 @@ internal class DatabaseSyncDomainMaterializer(
 
     private fun applyRssSearchSubscription(entity: ResolvedSyncEntity) {
         val queries = db.rssSearchSubscriptionQueries
-        val existing = queries.getAll().executeAsList().firstOrNull {
+        val existingRows = queries.getAll().executeAsList().filter {
             rssSearchSubscriptionSyncId(it.query, it.forumId) == entity.key.entityId.value
         }
         if (entity.tombstone != null) {
-            existing?.let {
+            existingRows.forEach {
+                db.localFavoriteItemQueries.findByTarget("RssSearch", it.id, 0).executeAsOneOrNull()?.let { item ->
+                    db.localFavoriteItemCategoryCrossRefQueries.deleteByItemId(item.id)
+                    db.localFavoriteItemCollectionCrossRefQueries.deleteByItemId(item.id)
+                    db.localFavoriteItemQueries.deleteById(item.id)
+                }
                 db.rssSearchPageCacheQueries.deleteBySubscription(it.id)
                 db.rssSearchSubscriptionResultQueries.deleteBySubscription(it.id)
+                db.localChapterStateQueries.deleteByParent("RssSearchThread", it.id)
                 queries.deleteById(it.id)
             }
             return
         }
+        val existing = existingRows.minByOrNull { it.id }
         val fields = entity.values()
         val updatedAt = fields.long("updatedAt")
         if (existing == null) {
@@ -275,6 +306,7 @@ internal class DatabaseSyncDomainMaterializer(
                 lastSearchId = null,
                 lastTotalCount = 0,
             )
+            projectRssChapterSettings(db, queries.lastInsertedId().executeAsOne(), entity.key.entityId.value)
         } else {
             queries.rename(fields.require("title"), updatedAt, existing.id)
             queries.setEnabled(fields.boolLong("enabled"), updatedAt, existing.id)
@@ -329,13 +361,16 @@ internal class DatabaseSyncDomainMaterializer(
     private fun applyDetailNote(entity: ResolvedSyncEntity) {
         if (entity.tombstone != null) {
             val identity = entity.key.entityId.value.parts(3)
-            db.detailNoteQueries.deleteByTarget(identity[0], identity[1].toLong(), identity[2].toLong())
+            val targetId = localReferenceId(identity[0], identity[1].toLong()) ?: return
+            db.detailNoteQueries.deleteByTarget(identity[0], targetId, identity[2].toLong())
             return
         }
         val fields = entity.values()
+        val targetType = fields.require("targetType")
+        val targetId = localReferenceId(targetType, fields.long("targetId")) ?: return
         db.detailNoteQueries.upsert(
-            fields.require("targetType"),
-            fields.long("targetId"),
+            targetType,
+            targetId,
             fields.long("authorId"),
             fields.require("content"),
             fields.long("createdAt"),
@@ -346,13 +381,16 @@ internal class DatabaseSyncDomainMaterializer(
     private fun applyBookmark(entity: ResolvedSyncEntity) {
         if (entity.tombstone != null) {
             val identity = entity.key.entityId.value.parts(3)
-            db.localBookMarkQueries.deleteByTarget(identity[0], identity[1].toLong(), identity[2].toLong())
+            val parentId = localReferenceId(identity[0], identity[1].toLong()) ?: return
+            db.localBookMarkQueries.deleteByTarget(identity[0], parentId, identity[2].toLong())
             return
         }
         val fields = entity.values()
+        val targetType = fields.require("targetType")
+        val parentId = localReferenceId(targetType, fields.long("parentId")) ?: return
         db.localBookMarkQueries.upsert(
-            fields.require("targetType"),
-            fields.long("parentId"),
+            targetType,
+            parentId,
             fields.long("targetId"),
             fields.require("title"),
             fields.boolLong("bookmarked"),
@@ -589,11 +627,14 @@ internal class DatabaseSyncDomainMaterializer(
             return
         }
         val fields = entity.values()
+        val targetType = fields.require("targetType")
+        val targetId = localReferenceId(targetType, fields.long("targetId")) ?: return
         val readAt = fields["readAt"]?.toLongOrNull()
         val dismissedAt = fields["dismissedAt"]?.toLongOrNull()
+        if (targetType == "RssSearch") queries.setTargetId(targetId, syncId)
         queries.upsertBySyncId(
-            targetType = fields.require("targetType"),
-            targetId = fields.long("targetId"),
+            targetType = targetType,
+            targetId = targetId,
             authorId = fields.long("authorId"),
             fid = fields["fid"]?.toLongOrNull(),
             forumName = fields["forumName"],
@@ -646,12 +687,16 @@ internal class DatabaseSyncDomainMaterializer(
         )
     }
 
-    private fun favoriteItem(fields: Map<String, String?>) =
-        db.localFavoriteItemQueries.findByTarget(
-            fields.require("targetType"),
-            fields.long("targetId"),
-            fields.long("authorId"),
-        ).executeAsOneOrNull()
+    private fun favoriteItem(fields: Map<String, String?>): me.thenano.yamibo.yamibo_app.LocalFavoriteItem? {
+        val targetType = fields.require("targetType")
+        val targetId = localReferenceId(targetType, fields.long("targetId")) ?: return null
+        return db.localFavoriteItemQueries.findByTarget(targetType, targetId, fields.long("authorId")).executeAsOneOrNull()
+    }
+
+    private fun localReferenceId(targetType: String, referenceId: Long): Long? = when (targetType) {
+        "RssSearch", "RssSearchThread" -> db.localRssSubscriptionId(referenceId)
+        else -> referenceId
+    }
 
     private fun ResolvedSyncEntity.values(): Map<String, String?> =
         fields.mapValues { it.value.value }

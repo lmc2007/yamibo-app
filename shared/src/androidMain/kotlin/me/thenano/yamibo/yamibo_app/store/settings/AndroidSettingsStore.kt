@@ -23,4 +23,7 @@ class AndroidSettingsStore(context: Context) : SettingsStore {
 
     override fun remove(key: String) = prefs.edit().remove(key).apply()
     override fun hasKey(key: String): Boolean = prefs.contains(key)
+
+    override fun keysWithPrefix(prefix: String): Set<String> =
+        prefs.all.keys.filterTo(linkedSetOf()) { it.startsWith(prefix) }
 }

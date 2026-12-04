@@ -40,3 +40,14 @@ remapLocalImage {
     UPDATE FavoriteUpdateTrackedTarget SET coverUrl = :newUrl WHERE coverUrl = :oldUrl;
     UPDATE FavoriteUpdateEvent SET coverUrl = :newUrl WHERE coverUrl = :oldUrl;
 }
+
+getExplicitLegacyCoverPreferences:
+SELECT * FROM ContentCover
+WHERE manualCoverUrl IS NOT NULL OR dynamicEnabled = 0
+ORDER BY updatedAt ASC, targetType ASC, targetId ASC;
+
+getCoverPreferenceSettings:
+SELECT known.settingKey, stored.value AS settingValue
+FROM AppSyncKnownSettingKey known
+LEFT JOIN AppSyncSettingValue stored ON stored.settingKey = known.settingKey AND stored.type = 'string'
+WHERE known.settingKey GLOB 'contentcover.preference.*';

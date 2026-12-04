@@ -10,6 +10,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -24,7 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import me.thenano.yamibo.yamibo_app.components.theme.YamiboTheme
 import me.thenano.yamibo.yamibo_app.i18n.i18n
-import me.thenano.yamibo.yamibo_app.profile.settings.backup.SmallBackupButton
+import me.thenano.yamibo.yamibo_app.components.controls.YamiboPrimaryButton
 
 internal enum class CloudAuthMode { Login, Register }
 
@@ -43,7 +45,8 @@ internal fun CloudLoginDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = colors.creamBackground,
-        titleContentColor = colors.textDark,
+        titleContentColor = colors.textOnBackground,
+        textContentColor = colors.textOnBackground,
         title = { Text(i18n("登入網盤帳戶"), fontWeight = FontWeight.Bold) },
         text = {
             Column {
@@ -72,11 +75,12 @@ internal fun CloudLoginDialog(
                     Text(
                         text = i18n("沒有帳戶？"),
                         fontSize = 12.sp,
-                        color = colors.textDark.copy(alpha = 0.6f),
+                        color = colors.textOnBackground,
                     )
                     Spacer(Modifier.width(6.dp))
-                    SmallBackupButton(
+                    CloudDialogAction(
                         text = if (mode == CloudAuthMode.Login) i18n("改用註冊") else i18n("改用登入"),
+                        enabled = !working,
                         onClick = {
                             mode = if (mode == CloudAuthMode.Login) {
                                 CloudAuthMode.Register
@@ -89,29 +93,50 @@ internal fun CloudLoginDialog(
             }
         },
         confirmButton = {
-            SmallBackupButton(
-                text = if (working) {
-                    i18n("處理中...")
-                } else if (mode == CloudAuthMode.Login) {
-                    i18n("登入")
-                } else {
-                    i18n("註冊")
-                },
+            YamiboPrimaryButton(
+                text = if (mode == CloudAuthMode.Login) i18n("登入") else i18n("註冊"),
+                busyText = i18n("處理中..."),
+                enabled = username.isNotBlank() && password.isNotEmpty(),
+                busy = working,
                 onClick = { onSubmit(username, password, mode) },
             )
         },
         dismissButton = {
-            SmallBackupButton(text = i18n("取消"), onClick = onDismiss)
+            CloudDialogAction(text = i18n("取消"), onClick = onDismiss)
         },
     )
 }
 
 @Composable
-private fun cloudTextFieldColors() = OutlinedTextFieldDefaults.colors(
-    focusedBorderColor = YamiboTheme.colors.brownDeep,
-    unfocusedBorderColor = YamiboTheme.colors.brownPrimary.copy(alpha = 0.35f),
-    focusedLabelColor = YamiboTheme.colors.brownDeep,
-    cursorColor = YamiboTheme.colors.brownDeep,
-    focusedContainerColor = Color.Transparent,
-    unfocusedContainerColor = Color.Transparent,
-)
+private fun CloudDialogAction(text: String, enabled: Boolean = true, onClick: () -> Unit) {
+    val colors = YamiboTheme.colors
+    TextButton(
+        enabled = enabled,
+        onClick = onClick,
+        colors = ButtonDefaults.textButtonColors(
+            contentColor = colors.textOnBackground,
+            disabledContentColor = colors.textOnBackground.copy(alpha = 0.5f),
+        ),
+    ) { Text(text) }
+}
+
+@Composable
+private fun cloudTextFieldColors(): androidx.compose.material3.TextFieldColors {
+    val colors = YamiboTheme.colors
+    val disabled = colors.textOnBackground.copy(alpha = 0.5f)
+    return OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = colors.textOnBackground,
+        unfocusedBorderColor = colors.textOnBackground.copy(alpha = 0.65f),
+        disabledBorderColor = disabled,
+        focusedLabelColor = colors.textOnBackground,
+        unfocusedLabelColor = colors.textOnBackground,
+        disabledLabelColor = disabled,
+        focusedTextColor = colors.textOnBackground,
+        unfocusedTextColor = colors.textOnBackground,
+        disabledTextColor = disabled,
+        cursorColor = colors.textOnBackground,
+        focusedContainerColor = Color.Transparent,
+        unfocusedContainerColor = Color.Transparent,
+        disabledContainerColor = Color.Transparent,
+    )
+}

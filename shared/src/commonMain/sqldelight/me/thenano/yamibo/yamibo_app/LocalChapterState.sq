@@ -5,13 +5,16 @@ INSERT OR REPLACE INTO LocalChapterState(
 
 getByTarget:
 SELECT * FROM LocalChapterState
-WHERE targetType = ? AND parentId = ? AND targetId = ?;
+WHERE targetType = ? AND parentId = ? AND targetId = ? AND read >= 0;
 
 getByParent:
 SELECT * FROM LocalChapterState
-WHERE targetType = ? AND parentId = ?;
+WHERE targetType = ? AND parentId = ? AND read >= 0;
 
 getAll:
+SELECT * FROM LocalChapterState WHERE read >= 0;
+
+getAllForSnapshot:
 SELECT * FROM LocalChapterState;
 
 deleteByTarget:
@@ -24,3 +27,11 @@ WHERE targetType = ? AND parentId = ?;
 
 deleteAll:
 DELETE FROM LocalChapterState;
+
+getRssChapterSettings:
+SELECT settingKey, value AS settingValue, updatedAtEpochMillis FROM AppSyncSettingValue
+WHERE settingKey LIKE :keyPattern AND type = 'string';
+
+getByTargetForSnapshot:
+SELECT * FROM LocalChapterState
+WHERE targetType = ? AND parentId = ? AND targetId = ?;

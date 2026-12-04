@@ -5,14 +5,44 @@ import me.thenano.yamibo.yamibo_app.repository.storeTextPositionDetail
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import me.thenano.yamibo.yamibo_app.Database
+import me.thenano.yamibo.yamibo_app.i18n.i18n
 import me.thenano.yamibo.yamibo_app.repository.BackupRepository
+import me.thenano.yamibo.yamibo_app.repository.FavoriteUpdateRepository.TargetMode
+import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterSyncKey
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterSyncValue
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.encodeChapterSetting
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.clearChapterProjection
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.projectChapterSetting
+import me.thenano.yamibo.yamibo_app.repository.contentcover.contentCoverPreferenceSyncSnapshot
+import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteStoreRepositoryImpl
+import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteStoreRevision
 import me.thenano.yamibo.yamibo_app.repository.settings.core.*
+import me.thenano.yamibo.yamibo_app.repository.settings.enumerateForumReadingModes
+import me.thenano.yamibo.yamibo_app.repository.settings.imageReaderModeSyncSnapshot
+import me.thenano.yamibo.yamibo_app.repository.forum.SmartComicSyncKey
+import me.thenano.yamibo.yamibo_app.repository.forum.SmartComicSyncPosition
+import me.thenano.yamibo.yamibo_app.repository.forum.saveSmartComicPosition
+import me.thenano.yamibo.yamibo_app.repository.forum.smartComicAccountBinding
+import me.thenano.yamibo.yamibo_app.repository.forum.smartComicProgressSyncSnapshot
 import me.thenano.yamibo.yamibo_app.store.settings.SettingsStore
 import me.thenano.yamibo.yamibo_app.util.time.currentLocalDateKeyAt
 import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncIdentityGenerator
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncPortabilityPolicy
+import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncMutationRecorder
+import me.thenano.yamibo.yamibo_app.repository.appsync.OperationRecordingSettingsStore
 import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
+import me.thenano.yamibo.yamibo_app.repository.rss.rssSyncReferenceId
+import me.thenano.yamibo.yamibo_app.repository.rss.RSS_SUBSCRIPTION_DOMAIN
+import me.thenano.yamibo.yamibo_app.repository.rss.toSyncDraft
+import me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncBulkDeletePolicy
+import me.thenano.yamibo.yamibo_app.repository.appsync.engine.BackupSnapshotMigrationPlanner
+import me.thenano.yamibo.yamibo_app.repository.appsync.engine.toSyncDraft
+import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncDomainId
+import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncEntityId
+import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKind
+import me.thenano.yamibo.yamibo_app.store.appsync.LocalSyncOperationDraft
 
 class BackupRepositoryImpl(
     private val db: Database,
@@ -26,6 +56,7 @@ class BackupRepositoryImpl(
         encodeDefaults = true
         prettyPrint = true
     },
+    private val currentSmartComicOwner: () -> Long? = { null },
 ) : BackupRepository {
     private val categoryQueries = db.localFavoriteCategoryQueries
     private val collectionQueries = db.localFavoriteCollectionQueries
@@ -59,7 +90,7 @@ class BackupRepositoryImpl(
         customName: String?,
     ): Result<BackupRepository.BackupFileInfo> = runCatching {
         val now = currentTimeMillis()
-        val backup = createSnapshot(now, PortableSnapshotScope.LocalBackup)
+        val backup = createSnapshot(now, PortableSnapshotScope.LocalBackup, currentSmartComicOwner())
         val bytes = json.encodeToString(YamiboBackupFile.serializer(), backup).encodeToByteArray()
         val written = storageProvider.writeBackupFile(
             fileName = backupFileName(nowMillis = now, automatic = automatic, customName = customName),
@@ -103,12 +134,13 @@ class BackupRepositoryImpl(
     override suspend fun setSelectedFolder(uri: String): Result<Unit> =
         storageProvider.setSelectedFolder(uri)
 
-    internal fun createAppSyncSnapshot(): YamiboBackupFile =
-        createSnapshot(currentTimeMillis(), PortableSnapshotScope.AppSync)
+    internal fun createAppSyncSnapshot(smartComicOwner: Long?): YamiboBackupFile =
+        createSnapshot(currentTimeMillis(), PortableSnapshotScope.AppSync, smartComicOwner)
 
     internal fun createSnapshot(
         now: Long,
         scope: PortableSnapshotScope,
+        smartComicOwner: Long? = null,
     ): YamiboBackupFile {
         val categories = categoryQueries.getAll().executeAsList()
         val collections = collectionQueries.getAll().executeAsList()
@@ -116,7 +148,17 @@ class BackupRepositoryImpl(
         val settings = settingsRegistries
             .flatMap { it.exportableSettingItems }
             .filterNot { shouldSkipSetting(it.storageKey) }
-            .mapNotNull(::settingToBackup)
+            .filter { scope == PortableSnapshotScope.LocalBackup || (
+                AppSyncPortabilityPolicy.isSettingPortable(it.storageKey) && settingsStore.hasKey(it.storageKey)
+            ) }
+            .mapNotNull(::settingToBackup) + snapshotReaderPreferences()
+
+        val comicProgress = if (scope == PortableSnapshotScope.AppSync && smartComicOwner != null) {
+            smartComicProgressSyncSnapshot(db, smartComicOwner)
+                .map { (key, value) -> BackupSetting(key, BackupSettingType.String, value) }
+        } else {
+            emptyList()
+        }
 
         return YamiboBackupFile(
             appVersionCode = appVersionCode,
@@ -179,176 +221,242 @@ class BackupRepositoryImpl(
                     BackupFavoriteItemCollection(it.itemId, it.collectionId, it.createdAt)
                 },
             ),
-            settings = settings,
-            notes = noteQueries.getAll().executeAsList().map {
-                BackupDetailNote(it.targetType, it.targetId, it.authorId, it.content, it.createdAt, it.updatedAt)
+            settings = settings + comicProgress,
+            smartComicProgress = smartComicOwner?.takeIf {
+                scope == PortableSnapshotScope.LocalBackup && it in 1..Int.MAX_VALUE
+            }?.let { owner ->
+                val positions = smartComicProgressSyncSnapshot(db, owner)
+                if (positions.isEmpty()) null else BackupSmartComicProgress(owner, positions)
             },
-            bookmarks = bookmarkQueries.getAll().executeAsList().map {
-                BackupBookMark(
-                    targetType = it.targetType,
-                    parentId = it.parentId,
-                    targetId = it.targetId,
-                    title = it.title,
-                    bookmarked = it.bookmarked != 0L,
-                    read = it.read != 0L,
-                    createdAt = it.createdAt,
-                    updatedAt = it.updatedAt,
-                )
-            },
-            readingState = BackupReadingState(
-                threadHistory = readingQueries.getAllWithAnchors().executeAsList().map {
-                    BackupThreadReadingHistory(
-                        threadId = it.threadId,
-                        threadType = it.threadType,
-                        threadName = it.threadName,
-                        threadCover = it.threadCover,
-                        forumName = it.forumName,
-                        forumId = it.forumId,
-                        authorId = it.authorId,
-                        page = it.page,
-                        postId = it.postId,
-                        postTitle = it.postTitle,
-                        anchorPostId = it.anchorPostId,
-                        anchorPostRatio = it.anchorPostRatio,
-                        anchorBlockId = it.anchorBlockId,
-                        anchorBlockType = it.anchorBlockType,
-                        anchorBlockRatio = it.anchorBlockRatio,
-                        globalScrollY = it.globalScrollY,
-                        viewportHeight = it.viewportHeight,
-                        firstVisibleItemIndex = it.firstVisibleItemIndex,
-                        firstVisibleItemOffset = it.firstVisibleItemOffset,
-                        historyOrigin = it.historyOrigin,
-                        lastVisitTime = it.lastVisitTime,
-                        lastUpdatedTime = it.lastUpdatedTime,
-                        floorAuthor = it.floorAuthor,
-                        imageSource = it.imageSource,
-                        imageOccurrence = it.occurrence,
-                    )
-                },
-                imageHistory = imageHistoryQueries.getAllWithAnchors().executeAsList().map {
-                    BackupImageReadingHistory(
-                        postId = it.postId,
-                        threadId = it.threadId,
-                        pageIndex = it.pageIndex,
-                        totalPages = it.totalPages,
-                        firstVisibleItemIndex = it.firstVisibleItemIndex,
-                        firstVisibleItemOffset = it.firstVisibleItemOffset,
-                        lastVisitTime = it.lastVisitTime,
-                        floorPid = it.floorPid,
-                        sourceId = it.sourceId,
-                        imageOccurrence = it.occurrence,
-                        forumPage = it.forumPage,
-                        scopeAuthor = it.scopeAuthor,
-                    )
-                },
-                tagMangaHistory = tagHistoryQueries.getAll().executeAsList().map {
-                    BackupTagMangaReadingHistory(
-                        tagId = it.tagId,
-                        tagName = it.tagName,
-                        tagPage = it.tagPage,
-                        threadId = it.threadId,
-                        threadTitle = it.threadTitle,
-                        threadImagePageIndex = it.threadImagePageIndex,
-                        threadImageTotalPages = it.threadImageTotalPages,
-                        firstVisibleItemIndex = it.firstVisibleItemIndex,
-                        firstVisibleItemOffset = it.firstVisibleItemOffset,
-                        lastVisitTime = it.lastVisitTime,
-                        coverUrl = it.coverUrl,
-                    )
-                },
-                tagCatalogHistory = tagCatalogHistoryQueries.getAll().executeAsList().map {
-                    BackupTagCatalogReadingHistory(
-                        tagId = it.tagId,
-                        tagName = it.tagName,
-                        tagPage = it.tagPage,
-                        threadId = it.threadId,
-                        threadTitle = it.threadTitle,
-                        threadPage = it.threadPage,
-                        postId = it.postId,
-                        postTitle = it.postTitle,
-                        authorId = it.authorId,
-                        anchorPostId = it.anchorPostId,
-                        anchorPostRatio = it.anchorPostRatio,
-                        anchorBlockId = it.anchorBlockId,
-                        anchorBlockType = it.anchorBlockType,
-                        anchorBlockRatio = it.anchorBlockRatio,
-                        viewportHeight = it.viewportHeight,
-                        firstVisibleItemIndex = it.firstVisibleItemIndex,
-                        firstVisibleItemOffset = it.firstVisibleItemOffset,
-                        lastVisitTime = it.lastVisitTime,
-                        coverUrl = it.coverUrl,
-                    )
-                },
-                rssSearchHistory = rssSearchHistoryQueries.getAll().executeAsList().map {
-                    BackupRssSearchReadingHistory(
-                        subscriptionId = it.subscriptionId,
-                        subscriptionTitle = it.subscriptionTitle,
-                        subscriptionQuery = it.subscriptionQuery,
-                        subscriptionPage = it.subscriptionPage,
-                        threadId = it.threadId,
-                        threadTitle = it.threadTitle,
-                        threadImagePageIndex = it.threadImagePageIndex,
-                        threadImageTotalPages = it.threadImageTotalPages,
-                        firstVisibleItemIndex = it.firstVisibleItemIndex,
-                        firstVisibleItemOffset = it.firstVisibleItemOffset,
-                        lastVisitTime = it.lastVisitTime,
-                        coverUrl = it.coverUrl,
-                    )
-                },
-                rssCatalogHistory = rssCatalogHistoryQueries.getAll().executeAsList().map {
-                    BackupRssCatalogReadingHistory(
-                        subscriptionId = it.subscriptionId,
-                        subscriptionTitle = it.subscriptionTitle,
-                        subscriptionQuery = it.subscriptionQuery,
-                        subscriptionPage = it.subscriptionPage,
-                        threadId = it.threadId,
-                        threadTitle = it.threadTitle,
-                        threadPage = it.threadPage,
-                        postId = it.postId,
-                        postTitle = it.postTitle,
-                        authorId = it.authorId,
-                        anchorPostId = it.anchorPostId,
-                        anchorPostRatio = it.anchorPostRatio,
-                        anchorBlockId = it.anchorBlockId,
-                        anchorBlockType = it.anchorBlockType,
-                        anchorBlockRatio = it.anchorBlockRatio,
-                        viewportHeight = it.viewportHeight,
-                        firstVisibleItemIndex = it.firstVisibleItemIndex,
-                        firstVisibleItemOffset = it.firstVisibleItemOffset,
-                        lastVisitTime = it.lastVisitTime,
-                        coverUrl = it.coverUrl,
-                    )
-                },
-                chapterState = if (scope == PortableSnapshotScope.LocalBackup) {
-                    chapterStateQueries.getAll().executeAsList().map {
+            notes = snapshotNotes(),
+            bookmarks = snapshotBookmarks(),
+            readingState = snapshotReadingHistory().copy(
+                chapterState = chapterStateQueries.getAllForSnapshot().executeAsList().map {
                     BackupChapterState(
                         targetType = it.targetType,
                         parentId = it.parentId,
                         targetId = it.targetId,
                         title = it.title,
-                        read = it.read != 0L,
+                        read = it.read > 0L,
                         progressPercent = it.progressPercent,
                         lastPageIndex = it.lastPageIndex,
                         totalPages = it.totalPages,
                         updatedAt = it.updatedAt,
+                        cleared = it.read < 0L,
                     )
-                    }
-                } else {
-                    emptyList()
                 },
-                readingTimeStats = readingTimeQueries.getAll().executeAsList().map {
-                    BackupReadingTimeStat(it.dateKey, it.durationMillis, it.updatedAt)
-                },
+                readingTimeStats = snapshotReadingTimes(),
             ),
             favoriteUpdates = createFavoriteUpdateSnapshot(),
         )
+    }
+
+    private fun snapshotReadingHistory() = BackupReadingState(
+        threadHistory = readingQueries.getAllWithAnchors().executeAsList().map {
+            BackupThreadReadingHistory(
+                threadId = it.threadId,
+                threadType = it.threadType,
+                threadName = it.threadName,
+                threadCover = it.threadCover,
+                forumName = it.forumName,
+                forumId = it.forumId,
+                authorId = it.authorId,
+                page = it.page,
+                postId = it.postId,
+                postTitle = it.postTitle,
+                anchorPostId = it.anchorPostId,
+                anchorPostRatio = it.anchorPostRatio,
+                anchorBlockId = it.anchorBlockId,
+                anchorBlockType = it.anchorBlockType,
+                anchorBlockRatio = it.anchorBlockRatio,
+                globalScrollY = it.globalScrollY,
+                viewportHeight = it.viewportHeight,
+                firstVisibleItemIndex = it.firstVisibleItemIndex,
+                firstVisibleItemOffset = it.firstVisibleItemOffset,
+                historyOrigin = it.historyOrigin,
+                lastVisitTime = it.lastVisitTime,
+                lastUpdatedTime = it.lastUpdatedTime,
+                floorAuthor = it.floorAuthor,
+                imageSource = it.imageSource,
+                imageOccurrence = it.occurrence,
+            )
+        },
+        imageHistory = imageHistoryQueries.getAllWithAnchors().executeAsList().map {
+            BackupImageReadingHistory(
+                postId = it.postId,
+                threadId = it.threadId,
+                pageIndex = it.pageIndex,
+                totalPages = it.totalPages,
+                firstVisibleItemIndex = it.firstVisibleItemIndex,
+                firstVisibleItemOffset = it.firstVisibleItemOffset,
+                lastVisitTime = it.lastVisitTime,
+                floorPid = it.floorPid,
+                sourceId = it.sourceId,
+                imageOccurrence = it.occurrence,
+                forumPage = it.forumPage,
+                scopeAuthor = it.scopeAuthor,
+            )
+        },
+        tagMangaHistory = tagHistoryQueries.getAll().executeAsList().map {
+            BackupTagMangaReadingHistory(
+                tagId = it.tagId,
+                tagName = it.tagName,
+                tagPage = it.tagPage,
+                threadId = it.threadId,
+                threadTitle = it.threadTitle,
+                threadImagePageIndex = it.threadImagePageIndex,
+                threadImageTotalPages = it.threadImageTotalPages,
+                firstVisibleItemIndex = it.firstVisibleItemIndex,
+                firstVisibleItemOffset = it.firstVisibleItemOffset,
+                lastVisitTime = it.lastVisitTime,
+                coverUrl = it.coverUrl,
+            )
+        },
+        tagCatalogHistory = tagCatalogHistoryQueries.getAll().executeAsList().map {
+            BackupTagCatalogReadingHistory(
+                tagId = it.tagId,
+                tagName = it.tagName,
+                tagPage = it.tagPage,
+                threadId = it.threadId,
+                threadTitle = it.threadTitle,
+                threadPage = it.threadPage,
+                postId = it.postId,
+                postTitle = it.postTitle,
+                authorId = it.authorId,
+                anchorPostId = it.anchorPostId,
+                anchorPostRatio = it.anchorPostRatio,
+                anchorBlockId = it.anchorBlockId,
+                anchorBlockType = it.anchorBlockType,
+                anchorBlockRatio = it.anchorBlockRatio,
+                viewportHeight = it.viewportHeight,
+                firstVisibleItemIndex = it.firstVisibleItemIndex,
+                firstVisibleItemOffset = it.firstVisibleItemOffset,
+                lastVisitTime = it.lastVisitTime,
+                coverUrl = it.coverUrl,
+            )
+        },
+        rssSearchHistory = rssSearchHistoryQueries.getAll().executeAsList().map {
+            BackupRssSearchReadingHistory(
+                subscriptionId = it.subscriptionId,
+                subscriptionTitle = it.subscriptionTitle,
+                subscriptionQuery = it.subscriptionQuery,
+                subscriptionPage = it.subscriptionPage,
+                threadId = it.threadId,
+                threadTitle = it.threadTitle,
+                threadImagePageIndex = it.threadImagePageIndex,
+                threadImageTotalPages = it.threadImageTotalPages,
+                firstVisibleItemIndex = it.firstVisibleItemIndex,
+                firstVisibleItemOffset = it.firstVisibleItemOffset,
+                lastVisitTime = it.lastVisitTime,
+                coverUrl = it.coverUrl,
+            )
+        },
+        rssCatalogHistory = rssCatalogHistoryQueries.getAll().executeAsList().map {
+            BackupRssCatalogReadingHistory(
+                subscriptionId = it.subscriptionId,
+                subscriptionTitle = it.subscriptionTitle,
+                subscriptionQuery = it.subscriptionQuery,
+                subscriptionPage = it.subscriptionPage,
+                threadId = it.threadId,
+                threadTitle = it.threadTitle,
+                threadPage = it.threadPage,
+                postId = it.postId,
+                postTitle = it.postTitle,
+                authorId = it.authorId,
+                anchorPostId = it.anchorPostId,
+                anchorPostRatio = it.anchorPostRatio,
+                anchorBlockId = it.anchorBlockId,
+                anchorBlockType = it.anchorBlockType,
+                anchorBlockRatio = it.anchorBlockRatio,
+                viewportHeight = it.viewportHeight,
+                firstVisibleItemIndex = it.firstVisibleItemIndex,
+                firstVisibleItemOffset = it.firstVisibleItemOffset,
+                lastVisitTime = it.lastVisitTime,
+                coverUrl = it.coverUrl,
+            )
+        },
+    )
+
+    private fun snapshotNotes() = noteQueries.getAll().executeAsList().map {
+        BackupDetailNote(it.targetType, it.targetId, it.authorId, it.content, it.createdAt, it.updatedAt)
+    }
+
+    private fun snapshotBookmarks() = bookmarkQueries.getAll().executeAsList().map {
+        BackupBookMark(
+            it.targetType, it.parentId, it.targetId, it.title, it.bookmarked != 0L, it.read != 0L,
+            it.createdAt, it.updatedAt,
+        )
+    }
+
+    private fun snapshotReadingTimes() = readingTimeQueries.getAll().executeAsList().map {
+        BackupReadingTimeStat(it.dateKey, it.durationMillis, it.updatedAt)
+    }
+
+    private fun snapshotRestorableRecords(): Map<Pair<SyncDomainId, SyncEntityId>, LocalSyncOperationDraft> {
+        val planner = BackupSnapshotMigrationPlanner()
+        val rssReferences = rssChapterParentsByLocalId().mapValues { (_, syncId) -> rssSyncReferenceId(syncId) }
+        return buildList {
+            snapshotNotes().forEach { it.toSyncDraft(rssReferences::get)?.let(::add) }
+            snapshotBookmarks().forEach { it.toSyncDraft(rssReferences::get)?.let(::add) }
+            snapshotReadingTimes().forEach { add(it.toSyncDraft()) }
+            addAll(planner.planReadingHistory(snapshotReadingHistory(), rssChapterParentsByLocalId()).drafts)
+            addAll(planner.planFavoriteUpdates(createFavoriteUpdateSnapshot(), rssReferences::get))
+        }.associateBy { it.domainId to it.entityId }
+    }
+
+    private fun recordRestoredRecords(
+        recorder: AppSyncMutationRecorder,
+        before: Map<Pair<SyncDomainId, SyncEntityId>, LocalSyncOperationDraft>,
+        mode: BackupRepository.RestoreMode,
+    ) {
+        if (mode == BackupRepository.RestoreMode.Overwrite) restoreDefaultUpdateChoices(before.values)
+        val after = snapshotRestorableRecords()
+        recorder.recordBatch(after.filter { (key, draft) -> before[key] != draft }.values.map { draft ->
+            draft.copy(entityGeneration = recorder.currentGeneration(draft.domainId.value, draft.entityId.value))
+        }) {}
+
+        if (mode == BackupRepository.RestoreMode.Overwrite) {
+            val removals = (before.keys - after.keys).filterNot { (domain, _) ->
+                domain.value == "favorite.update-fid-filter" || domain.value == "favorite.update-category-filter"
+            }.map { (domain, entity) ->
+                LocalSyncOperationDraft(
+                    domainId = domain,
+                    entityId = entity,
+                    kind = SyncOperationKind.Delete,
+                    fields = emptyMap(),
+                    entityGeneration = recorder.currentGeneration(domain.value, entity.value, recreate = false),
+                )
+            }
+            recorder.recordAuthorizedDeleteBatch(removals, "backup:overwrite-records") {}
+        }
+    }
+
+    private fun restoreDefaultUpdateChoices(before: Collection<LocalSyncOperationDraft>) {
+        val currentFids = updateFidChoiceQueries.getAll().executeAsList().mapTo(hashSetOf()) { it.fid }
+        val currentCategories = updateCategoryChoiceQueries.getAll().executeAsList().mapTo(hashSetOf()) { it.categorySyncId }
+        val now = currentTimeMillis()
+        before.filter { it.fields["enabled"] == "false" }.forEach { draft ->
+            when (draft.domainId.value) {
+                "favorite.update-fid-filter" -> {
+                    val fid = requireNotNull(draft.fields["fid"]).toLong()
+                    if (fid !in currentFids) updateFidChoiceQueries.upsertChoice(fid, 1L, null, now)
+                }
+                "favorite.update-category-filter" -> {
+                    val categorySyncId = requireNotNull(draft.fields["categorySyncId"])
+                    if (categorySyncId !in currentCategories) {
+                        updateCategoryChoiceQueries.upsertChoice(categorySyncId, 1L, null, now)
+                    }
+                }
+            }
+        }
     }
 
     private fun createFavoriteUpdateSnapshot(): BackupFavoriteUpdates {
         val categorySyncIds = categoryQueries.getAll().executeAsList()
             .associate { it.id to it.syncId }
         return BackupFavoriteUpdates(
-            events = updateEventQueries.getAll().executeAsList().map { event ->
+            events = updateEventQueries.getAll().executeAsList().mapNotNull { event ->
+                if (TargetMode.entries.none { it.name == event.mode }) return@mapNotNull null
                 val detailIds = event.detailIds.csvLongs()
                 val identity = favoriteUpdateEventIdentity(
                     targetType = event.targetType,
@@ -363,8 +471,9 @@ class BackupRepositoryImpl(
                     sourceDiscriminator = event.sourceDiscriminator,
                 )
                 BackupFavoriteUpdateEvent(
-                    syncId = event.syncId.ifBlank { identity.syncId },
-                    sourceFingerprint = event.sourceFingerprint.ifBlank { identity.sourceFingerprint },
+                    // Backup files use their own subscription table IDs. Rebuild the wire identity on import.
+                    syncId = identity.syncId,
+                    sourceFingerprint = identity.sourceFingerprint,
                     sourceDiscriminator = event.sourceDiscriminator.ifBlank { identity.sourceDiscriminator },
                     targetType = event.targetType,
                     targetId = event.targetId,
@@ -438,6 +547,7 @@ class BackupRepositoryImpl(
             "更新紀錄" to updates.events.size,
             "更新篩選" to updates.fidFilters.size + updates.categoryFilters.size,
         ).forEach { (name, size) -> requireBounded(name, size) }
+        requireBounded("章節進度", backup.smartComicProgress?.positions?.size ?: 0)
 
         requireUnique("收藏分類 localId", favorites.categories.map { it.localId })
         requireUnique("收藏集合 localId", favorites.collections.map { it.localId })
@@ -496,6 +606,7 @@ class BackupRepositoryImpl(
             require(it.updatedAt >= 0L) { "章節進度時間無效" }
         }
         val normalizedEvents = updates.events.map { event ->
+            require(TargetMode.entries.any { it.name == event.mode }) { i18n("更新紀錄類型無效") }
             require(event.detectedAt >= 0L) { "更新紀錄時間無效" }
             val expected = favoriteUpdateEventIdentity(
                 targetType = event.targetType,
@@ -543,35 +654,75 @@ class BackupRepositoryImpl(
         }
     }
 
+    private fun snapshotReaderPreferences(): List<BackupSetting> =
+        enumerateForumReadingModes(settingsStore).map { (key, mode) ->
+            BackupSetting(key, BackupSettingType.Enum, mode)
+        } + (imageReaderModeSyncSnapshot(db) + contentCoverPreferenceSyncSnapshot(db, settingsStore))
+            .map { (key, value) -> BackupSetting(key, BackupSettingType.String, value) }
+
     private fun restoreSnapshot(
         plan: RestorePlan,
         mode: BackupRepository.RestoreMode,
     ): BackupRepository.RestoreSummary {
         val backup = plan.backup
-        val settingsToTouch = if (mode == BackupRepository.RestoreMode.Overwrite) {
-            val registered = settingsRegistries.flatMap { it.exportableSettingItems }
-                .filterNot { shouldSkipSetting(it.storageKey) }
-                .mapNotNull(::settingToBackup)
-            (registered + backup.settings.filterNot { shouldSkipSetting(it.key) })
-                .distinctBy { it.key }
-        } else {
-            backup.settings.filterNot { shouldSkipSetting(it.key) }
+        val incomingSettings = backup.settings.filterNot {
+            shouldSkipSetting(it.key) || SmartComicSyncKey.decode(it.key) != null
         }
-        val settingsSnapshot = captureSettings(settingsToTouch)
+        val incomingKeys = incomingSettings.mapTo(hashSetOf()) { it.key }
+        val settingsToClear = if (mode == BackupRepository.RestoreMode.Overwrite) {
+            (settingsRegistries.flatMap { it.exportableSettingItems }.mapNotNull(::settingToBackup) +
+                snapshotReaderPreferences()).distinctBy { it.key }.filter {
+                it.key !in incomingKeys && !shouldSkipSetting(it.key)
+            }
+        } else {
+            emptyList()
+        }
+        // AppSync writes portable settings transactionally and updates the platform store
+        // after commit. Replaying them in the rollback path would enqueue new operations.
+        val settingsSnapshot = captureSettings((settingsToClear + incomingSettings).filter { setting ->
+            settingsStore !is OperationRecordingSettingsStore ||
+                !AppSyncPortabilityPolicy.isSettingPortable(setting.key)
+        })
 
         val categoryIdMap = mutableMapOf<Long, Long>()
         val collectionIdMap = mutableMapOf<Long, Long>()
         val itemIdMap = mutableMapOf<Long, Long>()
         val rssSubscriptionIdMap = mutableMapOf<Long, Long>()
+        var skippedRssHistory = 0
+        var skippedRssFavorites = 0
+        var skippedRssNotes = 0
+        var skippedRssBookmarks = 0
+        var skippedRssEvents = 0
 
         try {
             db.transaction {
+                val overwrittenChapters = if (
+                    mode == BackupRepository.RestoreMode.Overwrite && settingsStore is OperationRecordingSettingsStore
+                ) {
+                    activeChapterSyncKeys()
+                } else {
+                    emptySet()
+                }
+                val recorder = (settingsStore as? OperationRecordingSettingsStore)?.recorder
+                val recordRestoredFavorites = recorder?.let {
+                    FavoriteStoreRepositoryImpl(db, it).captureBackupRestoreSync(mode == BackupRepository.RestoreMode.Overwrite)
+                }
+                val recordsBeforeRestore = recorder?.let { snapshotRestorableRecords() }
+                val overwrittenSubscriptions = if (mode == BackupRepository.RestoreMode.Overwrite && recorder != null) {
+                    rssChapterParentsByLocalId().values.toSet()
+                } else {
+                    emptySet()
+                }
                 if (mode == BackupRepository.RestoreMode.Overwrite) {
                     clearRestorableDataWithinTransaction()
-                    settingsToTouch.forEach { settingsStore.remove(it.key) }
+                    if (settingsStore is OperationRecordingSettingsStore) {
+                        settingsStore.removeSettings(settingsToClear.map { it.key }, "backup:overwrite-settings")
+                    } else {
+                        settingsToClear.forEach { settingsStore.remove(it.key) }
+                    }
                 }
                 restoreFailureInjector?.invoke("after-clear")
-                restoreSettings(backup.settings)
+                restoreSettings(incomingSettings)
                 restoreFailureInjector?.invoke("after-settings")
 
             backup.favorites.categories.forEach { category ->
@@ -589,7 +740,7 @@ class BackupRepositoryImpl(
                         )
                     }
                 }
-                if (existing != null) {
+                if (existing != null && existing.syncId == null) {
                     categoryQueries.setSyncId(
                         category.syncId ?: SyncIdentityGenerator.stableEntityId().value,
                         existing.id,
@@ -621,7 +772,7 @@ class BackupRepositoryImpl(
                         )
                     }
                 }
-                if (existing != null) {
+                if (existing != null && existing.syncId == null) {
                     collectionQueries.setSyncId(
                         collection.syncId ?: SyncIdentityGenerator.stableEntityId().value,
                         targetId,
@@ -630,40 +781,7 @@ class BackupRepositoryImpl(
                 collectionIdMap[collection.localId] = targetId
             }
 
-            backup.favorites.items.forEach { item ->
-                val existing = if (mode == BackupRepository.RestoreMode.Merge) {
-                    itemQueries.findByTarget(item.targetType, item.targetId, item.authorId).executeAsOneOrNull()
-                } else null
-                val targetId = existing?.id ?: run {
-                    itemQueries.insertFavoriteItem(
-                        targetType = item.targetType,
-                        targetId = item.targetId,
-                        title = item.title,
-                        coverUrl = item.coverUrl,
-                        lastUpdatedTime = item.lastUpdatedTime,
-                        forumId = item.forumId,
-                        forumName = item.forNameSafe(),
-                        authorId = item.authorId,
-                        createdAt = item.createdAt,
-                        lastFavoriteStatusUpdateAt = item.lastFavoriteStatusUpdateAt,
-                    )
-                    itemQueries.findByTarget(item.targetType, item.targetId, item.authorId).executeAsOne().id
-                }
-                if (existing != null && item.lastFavoriteStatusUpdateAt > existing.lastFavoriteStatusUpdateAt) {
-                    itemQueries.updateFavoriteItem(
-                        title = item.title,
-                        coverUrl = item.coverUrl,
-                        lastUpdatedTime = item.lastUpdatedTime,
-                        forumId = item.forumId,
-                        forumName = item.forNameSafe(),
-                        authorId = item.authorId,
-                        lastFavoriteStatusUpdateAt = item.lastFavoriteStatusUpdateAt,
-                        id = existing.id,
-                    )
-                }
-                itemIdMap[item.localId] = targetId
-            }
-
+            val restoredSubscriptions = mutableListOf<LocalSyncOperationDraft>()
             backup.favorites.rssSubscriptions.forEach { subscription ->
                 val existing = if (mode == BackupRepository.RestoreMode.Merge) {
                     rssSubscriptionQueries.getAll().executeAsList().firstOrNull {
@@ -703,6 +821,72 @@ class BackupRepositoryImpl(
                     )
                 }
                 rssSubscriptionIdMap[subscription.localId] = targetId
+                if (recorder != null && (existing == null || subscription.updatedAt > existing.updatedAt)) {
+                    restoredSubscriptions += subscription.toSyncDraft().copy(
+                        entityGeneration = recorder.currentGeneration(RSS_SUBSCRIPTION_DOMAIN, subscription.syncId),
+                    )
+                }
+            }
+            if (recorder != null) {
+                recorder.recordBatch(restoredSubscriptions) {}
+                val restoredIds = backup.favorites.rssSubscriptions.mapTo(hashSetOf()) { it.syncId }
+                val removedIds = overwrittenSubscriptions - restoredIds
+                val domain = SyncDomainId(RSS_SUBSCRIPTION_DOMAIN)
+                val removals = removedIds.map { syncId ->
+                    LocalSyncOperationDraft(
+                        domainId = domain,
+                        entityId = SyncEntityId(syncId),
+                        kind = SyncOperationKind.Delete,
+                        fields = emptyMap(),
+                        entityGeneration = recorder.currentGeneration(RSS_SUBSCRIPTION_DOMAIN, syncId),
+                    )
+                }
+                if (removals.size > AppSyncBulkDeletePolicy.threshold(domain).absoluteCount) {
+                    recorder.recordAuthorizedDeleteBatch(removals, "backup:overwrite-rss") {}
+                } else {
+                    recorder.recordBatch(removals) {}
+                }
+            }
+
+            backup.favorites.items.forEach { source ->
+                val item = if (source.targetType == "RssSearch") {
+                    val targetId = rssSubscriptionIdMap[source.targetId] ?: run {
+                        skippedRssFavorites++
+                        return@forEach
+                    }
+                    source.copy(targetId = targetId)
+                } else source
+                val existing = if (mode == BackupRepository.RestoreMode.Merge) {
+                    itemQueries.findByTarget(item.targetType, item.targetId, item.authorId).executeAsOneOrNull()
+                } else null
+                val targetId = existing?.id ?: run {
+                    itemQueries.insertFavoriteItem(
+                        targetType = item.targetType,
+                        targetId = item.targetId,
+                        title = item.title,
+                        coverUrl = item.coverUrl,
+                        lastUpdatedTime = item.lastUpdatedTime,
+                        forumId = item.forumId,
+                        forumName = item.forNameSafe(),
+                        authorId = item.authorId,
+                        createdAt = item.createdAt,
+                        lastFavoriteStatusUpdateAt = item.lastFavoriteStatusUpdateAt,
+                    )
+                    itemQueries.findByTarget(item.targetType, item.targetId, item.authorId).executeAsOne().id
+                }
+                if (existing != null && item.lastFavoriteStatusUpdateAt > existing.lastFavoriteStatusUpdateAt) {
+                    itemQueries.updateFavoriteItem(
+                        title = item.title,
+                        coverUrl = item.coverUrl,
+                        lastUpdatedTime = item.lastUpdatedTime,
+                        forumId = item.forumId,
+                        forumName = item.forNameSafe(),
+                        authorId = item.authorId,
+                        lastFavoriteStatusUpdateAt = item.lastFavoriteStatusUpdateAt,
+                        id = existing.id,
+                    )
+                }
+                itemIdMap[item.localId] = targetId
             }
 
             backup.favorites.itemCategories.forEach { ref ->
@@ -716,8 +900,18 @@ class BackupRepositoryImpl(
                 val collectionId = collectionIdMap[ref.collectionLocalId] ?: return@forEach
                 itemCollectionQueries.insertCrossRef(itemId, collectionId, ref.createdAt)
             }
+            if (recordRestoredFavorites?.invoke() == true) {
+                afterCommit { FavoriteStoreRevision.notifyChanged() }
+            }
 
-            backup.notes.forEach note@{
+            backup.notes.forEach note@{ source ->
+                val it = if (source.targetType == "RssSearch") {
+                    val targetId = rssSubscriptionIdMap[source.targetId] ?: run {
+                        skippedRssNotes++
+                        return@note
+                    }
+                    source.copy(targetId = targetId)
+                } else source
                 val existing = noteQueries.getByTarget(it.targetType, it.targetId, it.authorId)
                     .executeAsOneOrNull()
                 if (mode == BackupRepository.RestoreMode.Merge &&
@@ -729,7 +923,14 @@ class BackupRepositoryImpl(
                 noteQueries.upsert(it.targetType, it.targetId, it.authorId, it.content, it.createdAt, it.updatedAt)
             }
 
-            backup.bookmarks.forEach bookmark@{
+            backup.bookmarks.forEach bookmark@{ source ->
+                val it = if (source.targetType == "RssSearchThread") {
+                    val parentId = rssSubscriptionIdMap[source.parentId] ?: run {
+                        skippedRssBookmarks++
+                        return@bookmark
+                    }
+                    source.copy(parentId = parentId)
+                } else source
                 val existing = bookmarkQueries.getByTarget(it.targetType, it.parentId, it.targetId)
                     .executeAsOneOrNull()
                 if (mode == BackupRepository.RestoreMode.Merge &&
@@ -859,7 +1060,10 @@ class BackupRepositoryImpl(
             }
 
             backup.readingState.rssSearchHistory.forEach history@{
-                val subscriptionId = rssSubscriptionIdMap[it.subscriptionId] ?: it.subscriptionId
+                val subscriptionId = rssSubscriptionIdMap[it.subscriptionId] ?: run {
+                    skippedRssHistory++
+                    return@history
+                }
                 val existing = rssSearchHistoryQueries.getBySubscriptionId(subscriptionId)
                     .executeAsOneOrNull()
                 if (mode == BackupRepository.RestoreMode.Merge &&
@@ -885,7 +1089,10 @@ class BackupRepositoryImpl(
             }
 
             backup.readingState.rssCatalogHistory.forEach history@{
-                val subscriptionId = rssSubscriptionIdMap[it.subscriptionId] ?: it.subscriptionId
+                val subscriptionId = rssSubscriptionIdMap[it.subscriptionId] ?: run {
+                    skippedRssHistory++
+                    return@history
+                }
                 val existing = rssCatalogHistoryQueries.getBySubscriptionId(subscriptionId)
                     .executeAsOneOrNull()
                 if (mode == BackupRepository.RestoreMode.Merge &&
@@ -918,27 +1125,7 @@ class BackupRepositoryImpl(
                 )
             }
 
-            backup.readingState.chapterState.forEach chapter@{
-                val existing = chapterStateQueries.getByTarget(it.targetType, it.parentId, it.targetId)
-                    .executeAsOneOrNull()
-                if (mode == BackupRepository.RestoreMode.Merge &&
-                    existing != null &&
-                    existing.updatedAt >= it.updatedAt
-                ) {
-                    return@chapter
-                }
-                chapterStateQueries.upsert(
-                    targetType = it.targetType,
-                    parentId = it.parentId,
-                    targetId = it.targetId,
-                    title = it.title,
-                    read = if (it.read) 1L else 0L,
-                    progressPercent = it.progressPercent,
-                    lastPageIndex = it.lastPageIndex,
-                    totalPages = it.totalPages,
-                    updatedAt = it.updatedAt,
-                )
-            }
+            restoreChapterStates(backup, mode, rssSubscriptionIdMap, overwrittenChapters)
 
             val localReadingTimes = readingTimeQueries.getAll().executeAsList().associateBy { it.dateKey }
             backup.readingState.readingTimeStats.forEach stat@{
@@ -951,12 +1138,16 @@ class BackupRepositoryImpl(
                 }
                 readingTimeQueries.upsert(it.dateKey, it.durationMillis, it.updatedAt)
             }
-
-            restoreFavoriteUpdates(
+            skippedRssEvents = restoreFavoriteUpdates(
                 backup = backup,
                 categoryIdMap = categoryIdMap,
+                rssSubscriptionIdMap = rssSubscriptionIdMap,
                 mode = mode,
             )
+            if (recorder != null && recordsBeforeRestore != null) {
+                recordRestoredRecords(recorder, recordsBeforeRestore, mode)
+            }
+            restoreSmartComicProgress(backup.smartComicProgress, recorder)
             restoreFailureInjector?.invoke("before-commit")
             }
         } catch (error: Throwable) {
@@ -967,10 +1158,10 @@ class BackupRepositoryImpl(
         }
 
         return BackupRepository.RestoreSummary(
-            favorites = backup.favorites.items.size + backup.favorites.rssSubscriptions.size,
+            favorites = backup.favorites.items.size + backup.favorites.rssSubscriptions.size - skippedRssFavorites,
             settings = backup.settings.size,
-            notes = backup.notes.size,
-            bookmarks = backup.bookmarks.size,
+            notes = backup.notes.size - skippedRssNotes,
+            bookmarks = backup.bookmarks.size - skippedRssBookmarks,
             readingHistory = backup.readingState.threadHistory.size +
                 backup.readingState.imageHistory.size +
                 backup.readingState.tagMangaHistory.size +
@@ -978,10 +1169,78 @@ class BackupRepositoryImpl(
                 backup.readingState.rssSearchHistory.size +
                 backup.readingState.rssCatalogHistory.size +
                 backup.readingState.chapterState.size +
-                backup.readingState.readingTimeStats.size,
-            updateRecords = backup.favoriteUpdates.events.size,
-            skippedRecords = plan.skippedCategoryFilters,
+                backup.readingState.readingTimeStats.size - skippedRssHistory,
+            updateRecords = backup.favoriteUpdates.events.size - skippedRssEvents,
+            skippedRecords = plan.skippedCategoryFilters + skippedRssHistory + skippedRssFavorites +
+                skippedRssNotes + skippedRssBookmarks + skippedRssEvents,
         )
+    }
+
+    private fun rssChapterParentsByLocalId(): Map<Long, String> =
+        rssSubscriptionQueries.getAll().executeAsList().associate {
+            it.id to rssSearchSubscriptionSyncId(it.query, it.forumId)
+        }
+
+    private fun activeChapterSyncKeys(): Set<ChapterSyncKey> {
+        val rssParents = rssChapterParentsByLocalId()
+        return chapterStateQueries.getAll().executeAsList().mapNotNull { row ->
+            chapterSyncKey(row.targetType, row.parentId, row.targetId, rssParents)
+        }.toSet()
+    }
+
+    private fun chapterSyncKey(
+        typeName: String,
+        parentId: Long,
+        targetId: Long,
+        rssParents: Map<Long, String>,
+    ): ChapterSyncKey? {
+        val type = TargetType.entries.firstOrNull { it.name == typeName } ?: return null
+        val stableParent = if (type == TargetType.RssSearchThread) {
+            rssParents[parentId] ?: return null
+        } else {
+            parentId.toString()
+        }
+        return ChapterSyncKey(type, stableParent, targetId)
+    }
+
+    private fun restoreChapterStates(
+        backup: YamiboBackupFile,
+        mode: BackupRepository.RestoreMode,
+        rssSubscriptionIdMap: Map<Long, Long>,
+        overwrittenChapters: Set<ChapterSyncKey>,
+    ) {
+        val recordingStore = settingsStore as? OperationRecordingSettingsStore
+        val rssParents = rssChapterParentsByLocalId()
+        val restoredKeys = hashSetOf<ChapterSyncKey>()
+        backup.readingState.chapterState.forEach chapter@{ chapter ->
+            val parentId = if (chapter.targetType == TargetType.RssSearchThread.name) {
+                rssSubscriptionIdMap[chapter.parentId] ?: return@chapter
+            } else chapter.parentId
+            val key = chapterSyncKey(chapter.targetType, parentId, chapter.targetId, rssParents) ?: return@chapter
+            val existing = chapterStateQueries.getByTargetForSnapshot(chapter.targetType, parentId, chapter.targetId)
+                .executeAsOneOrNull()
+            if (mode == BackupRepository.RestoreMode.Merge && existing != null && existing.updatedAt >= chapter.updatedAt) {
+                return@chapter
+            }
+            val value = if (chapter.cleared) null else ChapterSyncValue(
+                chapter.title, chapter.read, chapter.progressPercent, chapter.lastPageIndex,
+                chapter.totalPages, chapter.updatedAt,
+            )
+            val encoded = value.encodeChapterSetting()
+            recordingStore?.putDatabaseString(key.value, encoded)
+            projectChapterSetting(db, key, parentId, encoded, chapter.updatedAt)
+            restoredKeys += key
+        }
+        if (recordingStore == null) return
+        val localIdByRssParent = rssParents.entries.associate { (id, parent) -> parent to id }
+        val clearedAt = currentTimeMillis()
+        (overwrittenChapters - restoredKeys).forEach { key ->
+            recordingStore.putDatabaseString(key.value, null.encodeChapterSetting())
+            val parentId = if (key.type == TargetType.RssSearchThread) {
+                localIdByRssParent[key.parent]
+            } else key.parent.toLongOrNull()
+            if (parentId != null) clearChapterProjection(db, key.type, parentId, key.target, clearedAt)
+        }
     }
 
     private fun clearRestorableDataWithinTransaction() {
@@ -1015,12 +1274,17 @@ class BackupRepositoryImpl(
     private fun restoreFavoriteUpdates(
         backup: YamiboBackupFile,
         categoryIdMap: Map<Long, Long>,
+        rssSubscriptionIdMap: Map<Long, Long>,
         mode: BackupRepository.RestoreMode,
-    ) {
-        val existingEvents = updateEventQueries.getAll().executeAsList().associateBy { event ->
-            favoriteUpdateEventIdentity(
+    ): Int {
+        val rssReferences = rssChapterParentsByLocalId().mapValues { (_, syncId) -> rssSyncReferenceId(syncId) }
+        val existingEvents = updateEventQueries.getAll().executeAsList().mapNotNull { event ->
+            val wireId = if (event.targetType == "RssSearch") {
+                rssReferences[event.targetId] ?: return@mapNotNull null
+            } else event.targetId
+            val identity = favoriteUpdateEventIdentity(
                 targetType = event.targetType,
-                targetId = event.targetId,
+                targetId = wireId,
                 authorId = event.authorId,
                 mode = event.mode,
                 detailIds = event.detailIds.csvLongs(),
@@ -1029,9 +1293,22 @@ class BackupRepositoryImpl(
                 summary = event.summary,
                 title = event.title,
                 sourceDiscriminator = event.sourceDiscriminator,
-            ).syncId
-        }
-        backup.favoriteUpdates.events.forEach { event ->
+            )
+            identity.syncId to event
+        }.toMap()
+        var skipped = 0
+        backup.favoriteUpdates.events.forEach { source ->
+            val event = if (source.targetType == "RssSearch") {
+                val localId = rssSubscriptionIdMap[source.targetId]
+                val wireId = localId?.let(rssReferences::get)
+                if (localId == null || wireId == null) {
+                    skipped++
+                    return@forEach
+                }
+                val identity = source.identityForTarget(wireId)
+                source.copy(targetId = localId, syncId = identity.syncId,
+                    sourceFingerprint = identity.sourceFingerprint, sourceDiscriminator = identity.sourceDiscriminator)
+            } else source
             val existing = existingEvents[event.syncId]
             if (existing == null) {
                 updateEventQueries.upsertBySyncId(
@@ -1055,6 +1332,9 @@ class BackupRepositoryImpl(
                     sourceDiscriminator = event.sourceDiscriminator,
                 )
             } else if (mode == BackupRepository.RestoreMode.Merge) {
+                if (existing.syncId != event.syncId) {
+                    updateEventQueries.setIdentity(event.syncId, event.sourceFingerprint, event.sourceDiscriminator, existing.id)
+                }
                 laterNonNull(existing.readAt, event.readAt)?.let {
                     if (it != existing.readAt) updateEventQueries.markRead(it, existing.id)
                 }
@@ -1096,8 +1376,9 @@ class BackupRepositoryImpl(
             .eachCount()
         backup.favoriteUpdates.categoryFilters.forEach { filter ->
             val (localId, name) = categoryBySyncId[filter.categorySyncId] ?: return@forEach
+            val categorySyncId = categoryQueries.getById(localId).executeAsOneOrNull()?.syncId ?: return@forEach
             updateCategoryChoiceQueries.upsertChoice(
-                categorySyncId = filter.categorySyncId,
+                categorySyncId = categorySyncId,
                 enabled = if (filter.enabled) 1L else 0L,
                 winnerOperationId = null,
                 updatedAt = now,
@@ -1112,6 +1393,7 @@ class BackupRepositoryImpl(
                 updatedAt = now,
             )
         }
+        return skipped
     }
 
     private fun laterNonNull(left: Long?, right: Long?): Long? = when {
@@ -1154,6 +1436,29 @@ class BackupRepositoryImpl(
         }
     }
 
+    private fun restoreSmartComicProgress(snapshot: BackupSmartComicProgress?, recorder: AppSyncMutationRecorder?) {
+        if (snapshot == null || snapshot.positions.isEmpty()) return
+        val owner = currentSmartComicOwner()?.takeIf { it in 1..Int.MAX_VALUE } ?: return
+        if (snapshot.owner != owner) return
+        val binding = smartComicAccountBinding(owner)
+        val accountRecorder = recorder?.takeIf {
+            db.appSyncOperationQueries.getInstallation().executeAsOneOrNull()?.accountBinding == binding.value
+        }
+        val local = db.smartComicWorkQueries.progressForOwner(owner).executeAsList()
+            .associateBy { SmartComicSyncKey(it.fid, it.tid) }
+        // Always merge progress. A missing chapter or section cannot establish that it was reset.
+        val drafts = snapshot.positions.mapNotNull { (key, encoded) ->
+            val chapter = SmartComicSyncKey.decode(key) ?: return@mapNotNull null
+            val position = SmartComicSyncPosition.decode(encoded, binding) ?: return@mapNotNull null
+            if (position.owner != owner || local[chapter]?.let { it.observedAt >= position.observedAt } == true) {
+                return@mapNotNull null
+            }
+            db.saveSmartComicPosition(chapter, position)
+            accountRecorder?.let { position.draft(chapter, it.currentGeneration("settings", key)) }
+        }
+        accountRecorder?.recordBatch(drafts) {}
+    }
+
     private fun migrate(backup: YamiboBackupFile): YamiboBackupFile {
         if (backup.schemaVersion > CURRENT_BACKUP_SCHEMA_VERSION) {
             throw IllegalArgumentException("備份版本高於目前 App 支援版本，無法還原")
@@ -1174,13 +1479,17 @@ class BackupRepositoryImpl(
     }
 
     private fun settingToBackup(setting: SettingItem<*>): BackupSetting? {
-        val value = setting.getValue()
+        // Preserve a persisted enum name even when this client displays its fallback.
+        if (setting is EnumSetting<*>) {
+            val name = settingsStore.getString(setting.storageKey, setting.default.name)
+            return BackupSetting(setting.storageKey, BackupSettingType.Enum, name)
+        }
+        val value = setting.loadFromStore()
         return when (setting) {
             is IntSetting -> BackupSetting(setting.storageKey, BackupSettingType.Int, value.toString())
             is FloatSetting -> BackupSetting(setting.storageKey, BackupSettingType.Float, value.toString())
             is BoolSetting -> BackupSetting(setting.storageKey, BackupSettingType.Bool, value.toString())
             is StringSetting -> BackupSetting(setting.storageKey, BackupSettingType.String, value.toString())
-            is EnumSetting<*> -> BackupSetting(setting.storageKey, BackupSettingType.Enum, value.toString())
             else -> null
         }
     }
