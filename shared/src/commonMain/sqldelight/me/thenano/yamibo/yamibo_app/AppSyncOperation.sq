@@ -82,6 +82,24 @@ SET accountBinding = NULL,
     lastFullDiscoveryAt = NULL
 WHERE singletonId = 1;
 
+clearBackendSyncMetadata {
+    DELETE FROM AppSyncCheckpointAcknowledgement;
+    DELETE FROM AppSyncCheckpoint;
+    DELETE FROM AppSyncAppliedOperation;
+    DELETE FROM AppSyncCausalWatermark;
+    DELETE FROM AppSyncQuarantine;
+    DELETE FROM AppSyncRemoteBlog;
+    DELETE FROM AppSyncRemoteClassLink;
+    DELETE FROM AppSyncReplicaObservation;
+    DELETE FROM AppSyncJournalRetirementIntent;
+    DELETE FROM AppSyncBootstrapRollback;
+    DELETE FROM AppSyncRecoveryShadowOperation;
+    DELETE FROM AppSyncRecoverySegmentWrite;
+    DELETE FROM AppSyncRecoverySession;
+    DELETE FROM AppSyncCleanupObservation;
+    DELETE FROM AppSyncResolvedEntity;
+}
+
 advanceNextSequence:
 UPDATE AppSyncInstallation
 SET nextSequence = nextSequence + 1

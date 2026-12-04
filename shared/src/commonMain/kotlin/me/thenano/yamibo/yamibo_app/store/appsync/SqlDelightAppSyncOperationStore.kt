@@ -197,6 +197,23 @@ internal class SqlDelightAppSyncOperationStore(
         }
     }
 
+    fun resetBackendBinding() {
+        db.transaction {
+            val installation = requireInstallation()
+            queries.markReplicaOperationsDiscardedByRebootstrap(installation.deviceId.value, installation.deviceEpoch.value)
+            queries.updateInstallationIdentity(
+                accountBinding = null,
+                deviceId = SyncIdentityGenerator.deviceId().value,
+                deviceEpoch = SyncIdentityGenerator.deviceEpoch().value,
+                writerNonce = SyncIdentityGenerator.writerNonce().value,
+                nextSequence = 1L,
+                state = AppSyncInstallationState.Unbound.toDb(),
+            )
+            queries.prepareInstallationForCloudReset()
+            queries.clearBackendSyncMetadata()
+        }
+    }
+
     override fun prepareForCloudReset() {
         queries.prepareInstallationForCloudReset()
     }

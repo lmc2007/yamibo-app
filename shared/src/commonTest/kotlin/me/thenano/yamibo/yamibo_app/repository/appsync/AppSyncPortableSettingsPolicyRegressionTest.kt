@@ -9,8 +9,6 @@ class AppSyncPortableSettingsPolicyRegressionTest {
     @Test
     fun installationChoicesAndRuntimeStateStayLocalWhileExistingBackupsCanRestoreThem() {
         val keys = listOf(
-            "appsettings.appsyncbackend",
-            "appsync.backend",
             "appsettings.pancloudfolderid",
             "appsettings.pancloudusername",
             "appsettings.backuptocloudenabled",
@@ -39,6 +37,8 @@ class AppSyncPortableSettingsPolicyRegressionTest {
     @Test
     fun localIdentityDestructiveFlagAndFontPathsAreExcludedFromSyncAndBackup() {
         val keys = listOf(
+            "appsettings.appsyncbackend",
+            "appsync.backend",
             "appsync.database_generation",
             "appsync.journal_retirement_delete_enabled",
             "font_repository.loaded_fonts",

@@ -308,7 +308,7 @@ internal class AppSyncCloudUiController(
     }
 
     override fun clearCloudLinkCache() {
-        service.clearCloudLinkCache()
+        scope.launch { service.clearCloudLinkCache() }
     }
 
     override fun deleteCloudData() {

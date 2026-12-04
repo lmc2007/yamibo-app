@@ -65,9 +65,10 @@ internal object AppSyncPortabilityPolicy {
     )
 
     private val exactSettingDeclarations = listOf(
+        // Changing the backend requires resetting the installation through AppSyncService.
+        local("appsettings.appsyncbackend"),
+        local("appsync.backend"),
         // These settings retain their existing backup eligibility.
-        local("appsettings.appsyncbackend", includeInLocalBackup = true),
-        local("appsync.backend", includeInLocalBackup = true),
         local("appsettings.pancloudfolderid", includeInLocalBackup = true),
         local("appsettings.pancloudusername", includeInLocalBackup = true),
         local("appsettings.backuptocloudenabled", includeInLocalBackup = true),

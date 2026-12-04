@@ -18,7 +18,8 @@ internal class OperationRecordingSettingsStore(
     internal val recorder: AppSyncMutationRecorder,
 ) : SettingsStore, SettingsStoreChangeSource {
     override fun settingRevisions(key: String): StateFlow<Long>? =
-        if (isAppSyncLocalOnlySetting(key)) null else AppSyncScalarSettingsProjection.revisions
+        if (isAppSyncLocalOnlySetting(key) && key != "appsettings.appsyncbackend") null
+        else AppSyncScalarSettingsProjection.revisions
 
     override fun getInt(key: String, defaultValue: Int): Int =
         if (isAppSyncLocalOnlySetting(key)) delegate.getInt(key, defaultValue)

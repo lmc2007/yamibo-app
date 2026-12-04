@@ -1,6 +1,7 @@
 package me.thenano.yamibo.yamibo_app.repository.appsync.engine
 
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
+import io.github.littlesurvival.YamiboClient
 import io.github.littlesurvival.dto.value.FormHash
 import io.github.littlesurvival.dto.value.ThreadId
 import kotlinx.coroutines.cancelAndJoin
@@ -11,6 +12,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import me.thenano.yamibo.yamibo_app.repository.AuthRepository
 import me.thenano.yamibo.yamibo_app.repository.BackupRepository
 import me.thenano.yamibo.yamibo_app.repository.RssSearchSubscriptionRepository
 import me.thenano.yamibo.yamibo_app.repository.TagRepository
@@ -46,6 +48,7 @@ import me.thenano.yamibo.yamibo_app.repository.backup.YamiboBackupFile
 import me.thenano.yamibo.yamibo_app.Database
 import me.thenano.yamibo.yamibo_app.repository.ContentCoverRepository
 import me.thenano.yamibo.yamibo_app.repository.DetailNoteRepository.TargetType
+import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncService
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncMutationRecorder
 import me.thenano.yamibo.yamibo_app.repository.appsync.OperationRecordingSettingsStore
 import me.thenano.yamibo.yamibo_app.repository.appsync.model.AppSyncInstallationState
@@ -62,10 +65,13 @@ import me.thenano.yamibo.yamibo_app.repository.contentcover.migrateLegacyContent
 import me.thenano.yamibo.yamibo_app.repository.detailnote.DetailNoteRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteStoreRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteUpdateRepositoryImpl
+import me.thenano.yamibo.yamibo_app.repository.settings.AppSettingsRepository
+import me.thenano.yamibo.yamibo_app.repository.settings.AppSyncBackend
 import me.thenano.yamibo.yamibo_app.repository.settings.ImageReaderModeSyncKeys
 import me.thenano.yamibo.yamibo_app.repository.settings.ReadingMode
 import me.thenano.yamibo.yamibo_app.repository.settings.SyncingImageReaderModeOverrideRepository
 import me.thenano.yamibo.yamibo_app.store.appsync.SqlDelightAppSyncOperationStore
+import me.thenano.yamibo.yamibo_app.store.auth.CookieStore
 import me.thenano.yamibo.yamibo_app.store.settings.SettingsStore
 import java.lang.reflect.Proxy
 import java.nio.file.Files
@@ -664,6 +670,69 @@ class ReadingSettingSyncIntegrationTest {
                 "43", null, 10, null, null, 0, identity.syncId, identity.sourceFingerprint, identity.sourceDiscriminator,
             )
             assertTrue(device.createFavoriteUpdatesRepository().getActiveEvents().isEmpty())
+        }
+    }
+
+    @Test
+    fun backendSwitchSeedsEmptyDestinationWithTheLocalReaderPreference() = runBlocking {
+        val binding = SyncAccountBinding("test-account")
+        val destination = MemoryJournalRemote()
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { driver ->
+            val device = Device(driver, binding, destination, "switch-test")
+            device.rawSettings.putString("appsync.database_generation", "database-switch-test")
+            val auth = Proxy.newProxyInstance(AuthRepository::class.java.classLoader, arrayOf(AuthRepository::class.java)) { _, method, _ ->
+                when (method.name) {
+                    "getCookieStore" -> object : CookieStore {
+                        override fun save(value: String) = Unit
+                        override fun load(): String? = null
+                        override fun clear() = Unit
+                    }
+                    "getYamiboClient" -> YamiboClient(timeoutMillis = 60_000L)
+                    else -> error("Unexpected auth call: ${method.name}")
+                }
+            } as AuthRepository
+            val service = AppSyncService(device.db, device.rawSettings, auth, nowMillis = { 100L })
+            val thread = ThreadId(42)
+            device.reader.setThreadMode(thread, null, ReadingMode.SCROLL_CONTINUOUS)
+            val store = SqlDelightAppSyncOperationStore(device.db)
+            val oldOperation = store.pendingOperations().single()
+
+            service.switchBackend(AppSyncBackend.PAN_CLOUD)
+
+            val installation = requireNotNull(store.installation())
+            assertNull(installation.accountBinding)
+            assertEquals(AppSyncInstallationState.Unbound, installation.state)
+            assertTrue(store.pendingOperations().isEmpty())
+            assertEquals(ReadingMode.SCROLL_CONTINUOUS, device.reader.getThreadMode(thread, null))
+            val source = device.backup(YamiboBackupFile(appVersionCode = 1, createdAt = 1))
+            val coordinator = BootstrapCoordinator(store, destination, device.state, nowMillis = { 100L }) {
+                CapturedBootstrapSnapshot(BackupSnapshotMigrationPlanner().plan(source.createAppSyncSnapshot(null)), "fixture")
+            }
+            val result = assertIs<AppSyncBootstrapResult.Ready>(coordinator.bootstrap(binding))
+            assertEquals(AppSyncBootstrapMode.Seed, result.mode)
+            val migrated = store.pendingOperations().single()
+            assertEquals(oldOperation.entityId, migrated.entityId)
+            assertTrue(migrated.replicaKey != oldOperation.replicaKey)
+            assertEquals(1L, migrated.sequence.value)
+            device.sync()
+            val uploaded = assertIs<AppSyncJournalLoadResult.Success>(destination.loadJournals(binding, true))
+            assertEquals(listOf(migrated), uploaded.journals.single().payload.operations)
+        }
+    }
+
+    @Test
+    fun olderBackupCannotChangeTheSelectedBackendWithoutRebinding() = runBlocking {
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { driver ->
+            val binding = SyncAccountBinding("test-account")
+            val device = Device(driver, binding, MemoryJournalRemote(), "backup-backend")
+            val backend = AppSettingsRepository(device.settings).appSyncBackend
+            backend.setValue(AppSyncBackend.PAN_CLOUD)
+            val backup = YamiboBackupFile(appVersionCode = 1, createdAt = 1, settings = listOf(
+                BackupSetting(backend.storageKey, BackupSettingType.Enum, AppSyncBackend.FORUM.name),
+            ))
+            device.backup(backup).restoreBackup("fixture", BackupRepository.RestoreMode.Overwrite).getOrThrow()
+            assertEquals(AppSyncBackend.PAN_CLOUD, backend.getValue())
+            assertEquals(binding, SqlDelightAppSyncOperationStore(device.db).installation()?.accountBinding)
         }
     }
 

@@ -321,9 +321,9 @@ private fun BackendSelectionSection() {
         selectedValue = backend,
         onSelect = { newBackend ->
             if (newBackend != backend) {
-                appSettingsRepository.appSyncBackend.setValue(newBackend)
                 scope.launch {
-                    service?.resetForBackendSwitch()
+                    if (service == null) appSettingsRepository.appSyncBackend.setValue(newBackend)
+                    else service.switchBackend(newBackend)
                 }
             }
         },

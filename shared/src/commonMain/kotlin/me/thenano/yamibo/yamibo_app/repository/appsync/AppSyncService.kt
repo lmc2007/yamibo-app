@@ -4,6 +4,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import me.thenano.yamibo.yamibo_app.Database
 import me.thenano.yamibo.yamibo_app.repository.contentcover.migrateLegacyContentCoverSettings
 import me.thenano.yamibo.yamibo_app.repository.forum.clearSmartComicSyncPositions
@@ -75,6 +77,7 @@ import me.thenano.yamibo.yamibo_app.repository.settings.enumerateForumReadingMod
 import me.thenano.yamibo.yamibo_app.repository.settings.migrateLegacyImageReaderModeSettings
 import me.thenano.yamibo.yamibo_app.repository.settings.core.StringSetting
 import me.thenano.yamibo.yamibo_app.repository.settings.AppSettingsRepository
+import me.thenano.yamibo.yamibo_app.repository.settings.AppSyncBackend
 import me.thenano.yamibo.yamibo_app.store.appsync.SqlDelightAppSyncOperationStore
 import me.thenano.yamibo.yamibo_app.store.appsync.SqlDelightAppSyncRemoteBlogStore
 import me.thenano.yamibo.yamibo_app.store.appsync.SqlDelightAppSyncRecoveryStore
@@ -374,6 +377,8 @@ class AppSyncService(
             false,
         ),
     )
+    private val backendSetting = AppSettingsRepository(settingsStore).appSyncBackend
+
     private var panCloudRemote: me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncJournalRemote? = null
     private val remote = buildJournalRemote()
 
@@ -387,11 +392,10 @@ class AppSyncService(
             cleanupObservationStore = cleanupObservationStore,
             capacityFlags = capacityFlags,
         )
-        val settings = AppSettingsRepository(settingsStore)
         return SwitchableAppSyncJournalRemote(
             forumRemote = forum,
             panCloudRemoteProvider = { panCloudRemote },
-            backendProvider = settings.appSyncBackend::loadFromStore,
+            backendProvider = backendSetting::loadFromStore,
         )
     }
 
@@ -403,11 +407,18 @@ class AppSyncService(
         panCloudRemote = PanCloudJournalRemote(apiClient, accountRepository)
     }
 
-    /** 切換同步後端後，重置本機 installation 為 Unbound，讓下次同步重新 Seed/Join。 */
-    suspend fun resetForBackendSwitch(): AppSyncServiceStatus {
-        store.updateState(AppSyncInstallationState.Unbound)
-        return currentStatus()
+    suspend fun switchBackend(backend: AppSyncBackend): AppSyncServiceStatus = backendOperationLock.withLock {
+        if (backend == backendSetting.loadFromStore()) return@withLock currentStatus()
+
+        // Keep the materialized data for the destination's first sync and discard the old transport state.
+        store.resetBackendBinding()
+        backendSetting.setValue(backend)
+        currentBackendVersion++
+        AppSyncScalarSettingsProjection.notifyChanged()
+        statusFor(AppSyncInstallationState.Unbound, "尚未開始同步", AppSyncStatusMessage.NotStarted)
+            .also { mutableStatus.value = it }
     }
+
     private var localSnapshotSource: BackupRepositoryImpl? = null
     private val migrationPlanner = BackupSnapshotMigrationPlanner()
     private val localProjectionRepairPlanner = LocalProjectionRepairPlanner()
@@ -560,7 +571,10 @@ class AppSyncService(
         localSnapshotSource = repository
     }
 
-    suspend fun refresh(forceDiscovery: Boolean = false): AppSyncServiceStatus {
+    suspend fun refresh(forceDiscovery: Boolean = false): AppSyncServiceStatus =
+        backendOperationLock.withLock { refreshLocked(forceDiscovery) }
+
+    private suspend fun refreshLocked(forceDiscovery: Boolean): AppSyncServiceStatus {
         val binding = currentAccountBinding() ?: return pausedAuth("foreground_refresh")
         val installation = store.installation()
         return when {
@@ -593,14 +607,14 @@ class AppSyncService(
     }
 
     private suspend fun forcePushSeedToEmptyCloud(): AppSyncServiceStatus {
-        val preview = when (val result = previewForceOverride(AppSyncForceDirection.Push)) {
+        val preview = when (val result = previewForceOverrideLocked(AppSyncForceDirection.Push)) {
             is AppSyncForcePreviewResult.Ready -> result.preview
             is AppSyncForcePreviewResult.Failed -> return forcePushSeedFailure(
                 reason = result.reason,
                 kind = result.kind,
             )
         }
-        return when (val result = applyForceOverride(preview)) {
+        return when (val result = applyForceOverrideLocked(preview)) {
             is AppSyncForceApplyResult.Applied -> result.status
             AppSyncForceApplyResult.StalePreview -> forcePushSeedFailure(
                 "雲端資料在強制上傳前已變更，已停止自動覆蓋",
@@ -628,7 +642,9 @@ class AppSyncService(
     suspend fun synchronizeNow(
         forceDiscovery: Boolean = false,
         trigger: String = "manual",
-    ): AppSyncServiceStatus {
+    ): AppSyncServiceStatus = backendOperationLock.withLock { synchronizeNowLocked(forceDiscovery, trigger) }
+
+    private suspend fun synchronizeNowLocked(forceDiscovery: Boolean, trigger: String): AppSyncServiceStatus {
         val binding = currentAccountBinding() ?: return pausedAuth(trigger)
         val demand = beginReliabilityDemand(trigger)
         return try {
@@ -740,7 +756,9 @@ class AppSyncService(
         )
     }
 
-    suspend fun deleteCloudData(): AppSyncServiceStatus {
+    suspend fun deleteCloudData(): AppSyncServiceStatus = backendOperationLock.withLock { deleteCloudDataLocked() }
+
+    private suspend fun deleteCloudDataLocked(): AppSyncServiceStatus {
         val binding = currentAccountBinding() ?: return pausedAuth("cloud_reset")
         val formHash = authRepository.currentUser()?.formHash
             ?: return pausedAuth("cloud_reset")
@@ -791,7 +809,10 @@ class AppSyncService(
         return status
     }
 
-    fun clearCloudLinkCache(): AppSyncServiceStatus {
+    suspend fun clearCloudLinkCache(): AppSyncServiceStatus =
+        backendOperationLock.withLock { clearCloudLinkCacheLocked() }
+
+    private fun clearCloudLinkCacheLocked(): AppSyncServiceStatus {
         val binding = currentAccountBinding() ?: return pausedAuth("clear_cloud_link_cache")
         if (mutableStatus.value.phase == AppSyncServicePhase.Running) {
             return mutableStatus.value
@@ -808,7 +829,9 @@ class AppSyncService(
 
     suspend fun previewForceOverride(
         direction: AppSyncForceDirection,
-    ): AppSyncForcePreviewResult {
+    ): AppSyncForcePreviewResult = backendOperationLock.withLock { previewForceOverrideLocked(direction) }
+
+    private suspend fun previewForceOverrideLocked(direction: AppSyncForceDirection): AppSyncForcePreviewResult {
         val binding = currentAccountBinding()
             ?: return AppSyncForcePreviewResult.Failed(
                 "登入狀態已過期，請先刷新登入狀態",
@@ -817,7 +840,7 @@ class AppSyncService(
         val internalDirection = direction.toInternal()
         return when (val result = manualOverride.preview(binding, internalDirection)) {
             is ManualSyncPreviewResult.Ready -> AppSyncForcePreviewResult.Ready(
-                result.preview.toPublic(),
+                result.preview.toPublic().let { it.copy(token = "$currentBackendVersion:${it.token}") },
             )
             is ManualSyncPreviewResult.Failed -> {
                 Logger.w(
@@ -831,7 +854,12 @@ class AppSyncService(
 
     suspend fun applyForceOverride(
         preview: AppSyncForcePreview,
-    ): AppSyncForceApplyResult {
+    ): AppSyncForceApplyResult = backendOperationLock.withLock { applyForceOverrideLocked(preview) }
+
+    private suspend fun applyForceOverrideLocked(preview: AppSyncForcePreview): AppSyncForceApplyResult {
+        val prefix = "$currentBackendVersion:"
+        if (!preview.token.startsWith(prefix)) return AppSyncForceApplyResult.StalePreview
+        val localPreview = preview.copy(token = preview.token.removePrefix(prefix))
         val binding = currentAccountBinding()
             ?: return AppSyncForceApplyResult.Failed(
                 "登入狀態已過期，請先刷新登入狀態",
@@ -881,7 +909,7 @@ class AppSyncService(
                 AppSyncStatusMessage.ForcePullRunning
             },
         )
-        return when (val result = manualOverride.apply(binding, preview.toInternal())) {
+        return when (val result = manualOverride.apply(binding, localPreview.toInternal())) {
             is ManualSyncApplyResult.Applied -> {
                 val status = if (preview.direction == AppSyncForceDirection.Push) {
                     synchronize(
@@ -1410,6 +1438,10 @@ class AppSyncService(
     }
 
     companion object {
+        // The foreground and background use separate service instances for the same installation.
+        private val backendOperationLock = Mutex()
+        private var currentBackendVersion = 0L
+
         // Release switch for cloud sync, including local change recording and background jobs.
         // The fork supports the pan-cloud synchronization backend.
         const val MODULE_ENABLED = true
