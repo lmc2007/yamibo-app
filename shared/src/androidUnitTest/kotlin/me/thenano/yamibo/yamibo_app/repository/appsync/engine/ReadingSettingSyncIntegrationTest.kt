@@ -65,7 +65,9 @@ import me.thenano.yamibo.yamibo_app.repository.contentcover.migrateLegacyContent
 import me.thenano.yamibo.yamibo_app.repository.detailnote.DetailNoteRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteStoreRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteUpdateRepositoryImpl
+import me.thenano.yamibo.yamibo_app.repository.settings.AppLanguage
 import me.thenano.yamibo.yamibo_app.repository.settings.AppSettingsRepository
+import me.thenano.yamibo.yamibo_app.repository.settings.AppThemeMode
 import me.thenano.yamibo.yamibo_app.repository.settings.AppSyncBackend
 import me.thenano.yamibo.yamibo_app.repository.settings.ImageReaderModeSyncKeys
 import me.thenano.yamibo.yamibo_app.repository.settings.ReadingMode
@@ -733,6 +735,54 @@ class ReadingSettingSyncIntegrationTest {
             device.backup(backup).restoreBackup("fixture", BackupRepository.RestoreMode.Overwrite).getOrThrow()
             assertEquals(AppSyncBackend.PAN_CLOUD, backend.getValue())
             assertEquals(binding, SqlDelightAppSyncOperationStore(device.db).installation()?.accountBinding)
+        }
+    }
+
+    @Test
+    fun joiningExistingCloudKeepsCloudSettingsAndImportsMissingLocalPreferences() = runBlocking {
+        val binding = SyncAccountBinding("test-account")
+        val remote = MemoryJournalRemote()
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { firstDriver ->
+            JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { secondDriver ->
+                val first = Device(firstDriver, binding, remote, "cloud-owner")
+                val source = AppSettingsRepository(first.settings)
+                source.themeMode.setValue(AppThemeMode.DARK)
+                source.language.setValue(AppLanguage.ENGLISH)
+                first.sync()
+                first.settings.remove(source.language.storageKey)
+                first.sync()
+
+                val second = Device(secondDriver, binding, remote, "joining-device")
+                val secondStore = SqlDelightAppSyncOperationStore(second.db)
+                secondStore.resetBackendBinding()
+                val local = AppSettingsRepository(second.settings)
+                local.themeMode.setValue(AppThemeMode.LIGHT)
+                local.language.setValue(AppLanguage.SIMPLIFIED_CHINESE)
+                val thread = ThreadId(42)
+                second.reader.setThreadMode(thread, null, ReadingMode.SCROLL_CONTINUOUS)
+                val repository = second.backup(YamiboBackupFile(appVersionCode = 1, createdAt = 1))
+                val coordinator = BootstrapCoordinator(secondStore, remote, second.state, nowMillis = { 100L }) {
+                    val snapshot = repository.createAppSyncSnapshot(null)
+                    val settings = listOf(
+                        BackupSetting(local.themeMode.storageKey, BackupSettingType.Enum, local.themeMode.getValue().name),
+                        BackupSetting(local.language.storageKey, BackupSettingType.Enum, local.language.getValue().name),
+                    )
+                    CapturedBootstrapSnapshot(BackupSnapshotMigrationPlanner().plan(
+                        snapshot.copy(settings = snapshot.settings + settings),
+                    ), "fixture")
+                }
+
+                assertEquals(AppSyncBootstrapMode.Join, assertIs<AppSyncBootstrapResult.Ready>(coordinator.bootstrap(binding)).mode)
+                assertEquals(AppThemeMode.DARK, local.themeMode.getValue())
+                assertEquals(local.language.default, local.language.getValue())
+                assertEquals(ReadingMode.SCROLL_CONTINUOUS, second.reader.getThreadMode(thread, null))
+                assertEquals(ImageReaderModeSyncKeys.thread(42, null), secondStore.pendingOperations().single().entityId.value)
+                second.sync()
+                first.sync()
+                assertEquals(AppThemeMode.DARK, source.themeMode.getValue())
+                assertEquals(source.language.default, source.language.getValue())
+                assertEquals(ReadingMode.SCROLL_CONTINUOUS, first.reader.getThreadMode(thread, null))
+            }
         }
     }
 

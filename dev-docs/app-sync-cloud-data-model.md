@@ -446,11 +446,11 @@ identity、sequence allocation 與 migration outbox 在同一 transaction 完成
 ### Join
 
 只要有一個有效 Checkpoint 或 validated Journal operation，新的、重設的或需要 rebootstrap
-的 installation 走 Join。Join 以雲端為 authoritative：本機 legacy 值不做 semantic overlap
-比較、不進 outbox，也不覆蓋雲端。系統先將完整 pre-join portable snapshot 壓縮保存到
-`AppSyncBootstrapRollback`，附帶 account binding、database generation 與建立時間；再以單一
-transaction 採用 cloud projection、causal coverage、checkpoint metadata、新 replica epoch
-與 `Active` state。
+的 installation 走 Join。第一次加入時，雲端已有的設定值和刪除紀錄優先。雲端未收錄的本機設定
+可以進入 Migration outbox。已綁定同一帳號的設備重新加入時，新增支援的偏好只會在本機既有同步
+狀態和雲端都沒有該鍵時遷移。系統將 pre-join portable snapshot 壓縮保存到
+`AppSyncBootstrapRollback`，附帶 account binding、database generation 與建立時間，再採用
+cloud projection、causal coverage、checkpoint metadata、新 replica epoch 與 `Active` state。
 
 若 materialization 或 transaction 失敗，projection、causal metadata、outbox lifecycle 與
 installation identity 一起 rollback。已保存的 rollback snapshot供診斷與未來復原使用，
@@ -468,7 +468,7 @@ pending `UserAction` operations 保留並與 cloud operations 進 deterministic 
 - admission 決策完成前不得建立或上傳 migration operations。
 - 雲端載入失敗不得清除、覆蓋或刪除本機設定。
 - 幾乎空白的新設備不得被視為「最新完整狀態」。
-- Join 的 legacy local data 只能進 rollback snapshot，不能轉成 migration operations。
+- Join 時雲端已有的設定及其刪除紀錄優先於本機快照。
 - Force Pull 或 Force Push 成功時，資料 transaction 與 durable `Active` transition 必須一致。
 
 ## 閱讀歷史刪除與重建

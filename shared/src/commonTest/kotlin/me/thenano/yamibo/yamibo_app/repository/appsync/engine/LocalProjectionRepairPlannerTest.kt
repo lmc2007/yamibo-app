@@ -73,14 +73,14 @@ class LocalProjectionRepairPlannerTest {
     }
 
     @Test
-    fun existingSettingsStillUseOrdinaryRepairOnFirstJoinAndAudit() {
+    fun firstJoinPreservesOrdinarySettingsAndBoundAuditRepairsDivergence() {
         val live = draft("appsettings.applanguage")
         val deleted = draft("appsettings.apptheme")
         val cloud = reduce(listOf(live.copy(fields = settingFields("cloud"), entityGeneration = 2),
             deleted.copy(kind = SyncOperationKind.Delete, entityGeneration = 3)))
         val expected = listOf(live.copy(entityGeneration = 2), deleted.copy(entityGeneration = 4))
 
-        assertEquals(expected, planner.planFirstJoin(listOf(live, deleted), cloud))
+        assertEquals(emptyList(), planner.planFirstJoin(listOf(live, deleted), cloud))
         assertEquals(expected, planner.plan(listOf(live, deleted), cloud))
         assertFalse(planner.isRepresented(listOf(live, deleted), cloud))
     }

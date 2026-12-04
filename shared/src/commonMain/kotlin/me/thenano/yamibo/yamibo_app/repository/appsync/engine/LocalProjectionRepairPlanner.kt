@@ -81,11 +81,15 @@ internal class LocalProjectionRepairPlanner {
         current: ResolvedSyncEntity?,
         firstJoin: Boolean,
     ): Boolean {
-        if (current == null || !isMigratedFamily(local)) return false
+        if (current == null || local.domainId.value != "settings") return false
+        // A first join can fill missing preferences without treating an older local value
+        // as a new edit made after the device observed the cloud.
+        if (firstJoin) return true
+        if (!isMigratedFamily(local)) return false
         // Chapter clears use a string register so the clear and its clock travel together.
         val chapterReset = local.entityId.value.startsWith(CHAPTER_SETTING_PREFIX) &&
             current.fields["value"]?.value == "null"
-        return firstJoin || current.tombstone != null || chapterReset
+        return current.tombstone != null || chapterReset
     }
 
     private fun isMigratedFamily(local: LocalSyncOperationDraft): Boolean {
