@@ -682,19 +682,7 @@ class ReadingSettingSyncIntegrationTest {
         val destination = MemoryJournalRemote()
         JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { driver ->
             val device = Device(driver, binding, destination, "switch-test")
-            device.rawSettings.putString("appsync.database_generation", "database-switch-test")
-            val auth = Proxy.newProxyInstance(AuthRepository::class.java.classLoader, arrayOf(AuthRepository::class.java)) { _, method, _ ->
-                when (method.name) {
-                    "getCookieStore" -> object : CookieStore {
-                        override fun save(value: String) = Unit
-                        override fun load(): String? = null
-                        override fun clear() = Unit
-                    }
-                    "getYamiboClient" -> YamiboClient(timeoutMillis = 60_000L)
-                    else -> error("Unexpected auth call: ${method.name}")
-                }
-            } as AuthRepository
-            val service = AppSyncService(device.db, device.rawSettings, auth, nowMillis = { 100L })
+            val service = device.createAppSyncService()
             val thread = ThreadId(42)
             device.reader.setThreadMode(thread, null, ReadingMode.SCROLL_CONTINUOUS)
             val store = SqlDelightAppSyncOperationStore(device.db)
@@ -812,6 +800,35 @@ class ReadingSettingSyncIntegrationTest {
         }
     }
 
+    @Test
+    fun deletedPreferenceIgnoresStalePlatformValueAfterBackendReset() = runBlocking {
+        val remote = MemoryJournalRemote()
+        val binding = SyncAccountBinding("test-account")
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { driver ->
+            val device = Device(driver, binding, remote, "deleted-preference")
+            val registry = AppSettingsRepository(device.settings)
+            val key = registry.themeMode.storageKey
+            val service = device.createAppSyncService()
+            registry.themeMode.setValue(AppThemeMode.DARK)
+            device.settings.remove(key)
+
+            // A raw value can remain if the app is interrupted after the SQL commit.
+            device.rawSettings.putString(key, AppThemeMode.DARK.name)
+            SqlDelightAppSyncOperationStore(device.db).resetBackendBinding()
+            assertEquals(registry.themeMode.default, registry.themeMode.getValue())
+            assertTrue(!device.settings.hasKey(key))
+            service.registerSyncableSettings(listOf(registry))
+            assertEquals(registry.themeMode.default, registry.themeMode.getValue())
+            val backup = device.backup(YamiboBackupFile(appVersionCode = 1, createdAt = 1),
+                settingsRegistries = listOf(registry))
+            assertTrue(backup.createAppSyncSnapshot(null).settings.none { it.key == key })
+
+            registry.themeMode.setValue(AppThemeMode.DARK)
+            assertEquals(AppThemeMode.DARK, registry.themeMode.getValue())
+            assertTrue(device.settings.hasKey(key))
+        }
+    }
+
     private class Device(
         driver: JdbcSqliteDriver,
         private val binding: SyncAccountBinding,
@@ -833,6 +850,22 @@ class ReadingSettingSyncIntegrationTest {
         val notes = DetailNoteRepositoryImpl(db, recorder)
         val favorites = FavoriteStoreRepositoryImpl(db, recorder)
         private val engine = OperationSyncEngine(store, remote, state, nowMillis = { 100L }, ownerId = { name })
+
+        fun createAppSyncService(): AppSyncService {
+            rawSettings.putString("appsync.database_generation", "database-$name")
+            val auth = Proxy.newProxyInstance(AuthRepository::class.java.classLoader, arrayOf(AuthRepository::class.java)) { _, method, _ ->
+                when (method.name) {
+                    "getCookieStore" -> object : CookieStore {
+                        override fun save(value: String) = Unit
+                        override fun load(): String? = null
+                        override fun clear() = Unit
+                    }
+                    "getYamiboClient" -> YamiboClient(timeoutMillis = 60_000L)
+                    else -> error("Unexpected auth call: ${method.name}")
+                }
+            } as AuthRepository
+            return AppSyncService(db, rawSettings, auth, nowMillis = { 100L })
+        }
 
         fun createFavoriteUpdatesRepository() = FavoriteUpdateRepositoryImpl(
             db, favorites, unusedRepository<ThreadRepository>(), unusedRepository<TagRepository>(),

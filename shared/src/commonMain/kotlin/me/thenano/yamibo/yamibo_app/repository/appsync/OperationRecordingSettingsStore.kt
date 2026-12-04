@@ -22,32 +22,28 @@ internal class OperationRecordingSettingsStore(
         else AppSyncScalarSettingsProjection.revisions
 
     override fun getInt(key: String, defaultValue: Int): Int =
-        if (isAppSyncLocalOnlySetting(key)) delegate.getInt(key, defaultValue)
-        else canonical(key)?.toIntOrNull() ?: delegate.getInt(key, defaultValue)
+        readSetting(key, { delegate.getInt(key, defaultValue) }) { it?.toIntOrNull() ?: defaultValue }
 
     override fun putInt(key: String, value: Int) = put(key, "int", value.toString()) {
         delegate.putInt(key, value)
     }
 
     override fun getFloat(key: String, defaultValue: Float): Float =
-        if (isAppSyncLocalOnlySetting(key)) delegate.getFloat(key, defaultValue)
-        else canonical(key)?.toFloatOrNull() ?: delegate.getFloat(key, defaultValue)
+        readSetting(key, { delegate.getFloat(key, defaultValue) }) { it?.toFloatOrNull() ?: defaultValue }
 
     override fun putFloat(key: String, value: Float) = put(key, "float", value.toString()) {
         delegate.putFloat(key, value)
     }
 
     override fun getString(key: String, defaultValue: String): String =
-        if (isAppSyncLocalOnlySetting(key)) delegate.getString(key, defaultValue)
-        else canonical(key) ?: delegate.getString(key, defaultValue)
+        readSetting(key, { delegate.getString(key, defaultValue) }) { it ?: defaultValue }
 
     override fun putString(key: String, value: String) = put(key, "string", value) {
         delegate.putString(key, value)
     }
 
     override fun getBoolean(key: String, defaultValue: Boolean): Boolean =
-        if (isAppSyncLocalOnlySetting(key)) delegate.getBoolean(key, defaultValue)
-        else canonical(key)?.toBooleanStrictOrNull() ?: delegate.getBoolean(key, defaultValue)
+        readSetting(key, { delegate.getBoolean(key, defaultValue) }) { it?.toBooleanStrictOrNull() ?: defaultValue }
 
     override fun putBoolean(key: String, value: Boolean) = put(key, "bool", value.toString()) {
         delegate.putBoolean(key, value)
@@ -63,7 +59,7 @@ internal class OperationRecordingSettingsStore(
             val queries = db.appSyncOperationQueries
             val drafts = syncKeys.mapNotNull { key ->
                 val existing = queries.getSyncSettingValue(key).executeAsOneOrNull()
-                if (existing == null && !delegate.hasKey(key)) return@mapNotNull null
+                if (existing == null && !hasKey(key)) return@mapNotNull null
                 LocalSyncOperationDraft(
                     domainId = SyncDomainId("settings"),
                     entityId = SyncEntityId(key),
@@ -92,9 +88,14 @@ internal class OperationRecordingSettingsStore(
     }
 
     override fun hasKey(key: String): Boolean =
-        if (isAppSyncLocalOnlySetting(key)) delegate.hasKey(key) else
-            db.appSyncOperationQueries.getSyncSettingValue(key).executeAsOneOrNull() != null ||
-            delegate.hasKey(key)
+        readSetting(key, { delegate.hasKey(key) }) { it != null }
+
+    private inline fun <T> readSetting(key: String, readLegacy: () -> T, readProjection: (String?) -> T): T {
+        if (isAppSyncLocalOnlySetting(key)) return readLegacy()
+        // A known key with no value has been cleared. The platform copy can lag a DB commit.
+        val known = db.appSyncOperationQueries.getKnownSyncSettingValue(key).executeAsOneOrNull()
+        return if (known == null) readLegacy() else readProjection(known.settingValue)
+    }
 
     override fun keysWithPrefix(prefix: String): Set<String> = delegate.keysWithPrefix(prefix)
 

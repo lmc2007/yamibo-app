@@ -540,7 +540,7 @@ class AppSyncService(
                 .filterNot { isAppSyncLocalOnlySetting(it.storageKey) }
                 .filter { settingsStore.hasKey(it.storageKey) }
                 .forEach { setting ->
-                    if (db.appSyncOperationQueries.getSyncSettingValue(setting.storageKey)
+                    if (db.appSyncOperationQueries.getKnownSyncSettingValue(setting.storageKey)
                             .executeAsOneOrNull() != null
                     ) {
                         return@forEach
