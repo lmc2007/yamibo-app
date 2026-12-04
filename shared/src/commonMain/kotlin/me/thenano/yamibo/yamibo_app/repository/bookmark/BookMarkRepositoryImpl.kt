@@ -1,14 +1,15 @@
 ﻿package me.thenano.yamibo.yamibo_app.repository.bookmark
 
 import me.thenano.yamibo.yamibo_app.Database
+import me.thenano.yamibo.yamibo_app.LocalBookMark
 import me.thenano.yamibo.yamibo_app.repository.BookMarkRepository
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncMutationRecorder
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKind
+import me.thenano.yamibo.yamibo_app.repository.rss.rssSyncReferenceId
 import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
-import me.thenano.yamibo.yamibo_app.LocalBookMark
 
 class BookMarkRepositoryImpl internal constructor(
-    db: Database,
+    private val db: Database,
     private val mutationRecorder: AppSyncMutationRecorder? = null,
 ) : BookMarkRepository {
     private val queries = db.localBookMarkQueries
@@ -81,26 +82,18 @@ class BookMarkRepositoryImpl internal constructor(
         val nextRead = read ?: ((existing?.read ?: 0L) != 0L)
         val nextTitle = title.ifBlank { existing?.title.orEmpty() }
         val createdAt = existing?.createdAt ?: now
-        val fields = fields(
-            targetType = targetType.name,
-            parentId = parentId,
-            targetId = targetId,
-            title = nextTitle,
-            bookmarked = nextBookmarked,
-            read = nextRead,
-            createdAt = createdAt,
-            updatedAt = now,
-        )
         val delete = !nextBookmarked && !nextRead
         if (delete && existing == null) return
         mutate(
-            entityId = entityId(targetType.name, parentId, targetId),
+            targetType = targetType.name,
+            parentId = parentId,
+            targetId = targetId,
             kind = when {
                 delete -> SyncOperationKind.Delete
                 existing == null -> SyncOperationKind.Put
                 else -> SyncOperationKind.Patch
             },
-            fields = fields,
+            fields = fields(nextTitle, nextBookmarked, nextRead, createdAt, now),
         ) {
             if (delete) {
                 queries.deleteByTarget(targetType.name, parentId, targetId)
@@ -121,12 +114,11 @@ class BookMarkRepositoryImpl internal constructor(
 
     private fun deleteExisting(existing: LocalBookMark) {
         mutate(
-            entityId = entityId(existing.targetType, existing.parentId, existing.targetId),
+            targetType = existing.targetType,
+            parentId = existing.parentId,
+            targetId = existing.targetId,
             kind = SyncOperationKind.Delete,
             fields = fields(
-                targetType = existing.targetType,
-                parentId = existing.parentId,
-                targetId = existing.targetId,
                 title = existing.title,
                 bookmarked = existing.bookmarked != 0L,
                 read = existing.read != 0L,
@@ -139,40 +131,50 @@ class BookMarkRepositoryImpl internal constructor(
     }
 
     private fun mutate(
-        entityId: String,
-        kind: SyncOperationKind,
-        fields: Map<String, String?>,
-        mutation: () -> Unit,
-    ) {
-        if (mutationRecorder == null) {
-            mutation()
-        } else {
-            mutationRecorder.record(DOMAIN, entityId, kind, fields) { mutation() }
-        }
-    }
-
-    private fun fields(
         targetType: String,
         parentId: Long,
         targetId: Long,
+        kind: SyncOperationKind,
+        fields: Map<String, String>,
+        mutation: () -> Unit,
+    ) {
+        val wireParentId = if (targetType == BookMarkRepository.TargetType.RssSearchThread.name) {
+            db.rssSyncReferenceId(parentId)
+        } else {
+            parentId
+        }
+        val recorder = mutationRecorder
+        if (wireParentId == null || recorder == null) {
+            mutation()
+            return
+        }
+        val entityId = "$targetType|$wireParentId|$targetId"
+        recorder.record(
+            domain = DOMAIN,
+            entityId = entityId,
+            kind = kind,
+            fields = fields + mapOf(
+                "targetType" to targetType,
+                "parentId" to wireParentId.toString(),
+                "targetId" to targetId.toString(),
+            ),
+            entityGeneration = recorder.currentGeneration(DOMAIN, entityId, recreate = kind == SyncOperationKind.Put),
+        ) { mutation() }
+    }
+
+    private fun fields(
         title: String,
         bookmarked: Boolean,
         read: Boolean,
         createdAt: Long,
         updatedAt: Long,
     ) = mapOf(
-        "targetType" to targetType,
-        "parentId" to parentId.toString(),
-        "targetId" to targetId.toString(),
         "title" to title,
         "bookmarked" to bookmarked.toString(),
         "read" to read.toString(),
         "createdAt" to createdAt.toString(),
         "updatedAt" to updatedAt.toString(),
     )
-
-    private fun entityId(targetType: String, parentId: Long, targetId: Long): String =
-        "$targetType|$parentId|$targetId"
 
     private fun LocalBookMark.toEntry(): BookMarkRepository.Entry {
         return BookMarkRepository.Entry(

@@ -437,6 +437,138 @@ class ReadingSettingSyncIntegrationTest {
     }
 
     @Test
+    fun rssFavoriteRestoreAndSyncUseEachDevicesSubscriptionId() = runBlocking {
+        val binding = SyncAccountBinding("test-account")
+        val remote = MemoryJournalRemote()
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { firstDriver ->
+            JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { secondDriver ->
+                val first = Device(firstDriver, binding, remote, "first")
+                val second = Device(secondDriver, binding, remote, "second")
+                second.db.rssSearchSubscriptionQueries.insertSubscription(
+                    "Unrelated", "unrelated", null, null, 1, 1, 1, null, null, null, null, null, 0,
+                )
+                val fixture = rssRelatedRecordsBackup()
+                first.backup(fixture).restoreBackup("fixture", BackupRepository.RestoreMode.Merge).getOrThrow()
+                first.sync()
+                second.sync()
+
+                val firstId = first.assertRssRelatedRecords()
+                val secondId = second.assertRssRelatedRecords()
+                assertTrue(firstId != secondId)
+                // An older client could have materialized the wire value directly into SQLite.
+                val secondEvent = second.db.favoriteUpdateEventQueries.getAll().executeAsList().single()
+                val wireId = me.thenano.yamibo.yamibo_app.repository.rss.rssSyncReferenceId(
+                    rssSearchSubscriptionSyncId("portable", null),
+                )
+                secondDriver.execute(null, "UPDATE FavoriteUpdateEvent SET targetId = $wireId WHERE id = ${secondEvent.id}", 0)
+                second.createFavoriteUpdatesRepository()
+                assertEquals(secondId, second.db.favoriteUpdateEventQueries.getById(secondEvent.id).executeAsOne().targetId)
+                // Existing duplicate local rows should not make the stable subscription unresolvable.
+                first.db.rssSearchSubscriptionQueries.insertSubscription(
+                    "Duplicate", " PORTABLE ", null, null, 1, 1, 99, null, null, null, null, null, 0,
+                )
+                second.notes.saveNote(TargetType.RssSearch, secondId, 0, "Edited on the second device")
+                second.bookmarks.setBookmarked(me.thenano.yamibo.yamibo_app.repository.BookMarkRepository.TargetType.RssSearchThread,
+                    secondId, 456, "New chapter", true)
+                second.sync()
+                first.sync()
+                assertEquals("Edited on the second device", first.notes.getNote(TargetType.RssSearch, firstId, 0)?.content)
+                assertTrue(first.db.localBookMarkQueries.getAll().executeAsList().any { it.parentId == firstId && it.targetId == 456L })
+                val event = first.db.favoriteUpdateEventQueries.getAll().executeAsList().single()
+                first.createFavoriteUpdatesRepository().dismissEvent(event.id)
+                first.sync()
+                second.sync()
+                assertEquals(first.db.favoriteUpdateEventQueries.getById(event.id).executeAsOne().dismissedAt,
+                    second.db.favoriteUpdateEventQueries.getAll().executeAsList().single().dismissedAt)
+            }
+        }
+    }
+
+    @Test
+    fun deletingRssFavoriteAlsoDeletesItsSubscriptionOnAnotherDevice() = runBlocking {
+        val binding = SyncAccountBinding("test-account")
+        val remote = MemoryJournalRemote()
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { firstDriver ->
+            JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { secondDriver ->
+                val first = Device(firstDriver, binding, remote, "first")
+                val second = Device(secondDriver, binding, remote, "second")
+                val fixture = rssRelatedRecordsBackup()
+                first.backup(fixture.copy(favorites = fixture.favorites.copy(items = emptyList(),
+                    itemCategories = emptyList(), itemCollections = emptyList())))
+                    .restoreBackup("fixture", BackupRepository.RestoreMode.Merge).getOrThrow()
+                val id = first.db.rssSearchSubscriptionQueries.getAll().executeAsList().single().id
+                first.favorites.addRssSearchFavorite(id, "Saved search", null, null, emptyList(), emptyList())
+                first.sync()
+                second.sync()
+                assertEquals("portable", second.db.rssSearchSubscriptionQueries.getAll().executeAsList().single().query)
+
+                first.favorites.deleteFavoriteItems(setOf(first.db.localFavoriteItemQueries.getAll().executeAsList().single().id))
+                first.sync()
+                second.sync()
+                assertTrue(first.db.rssSearchSubscriptionQueries.getAll().executeAsList().isEmpty())
+                assertTrue(second.db.rssSearchSubscriptionQueries.getAll().executeAsList().isEmpty())
+                assertTrue(second.db.localFavoriteItemQueries.getAll().executeAsList().isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun legacyNumericRssNotesDoNotAttachToAnUnrelatedSubscription() = runBlocking {
+        val binding = SyncAccountBinding("test-account")
+        val remote = MemoryJournalRemote()
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { firstDriver ->
+            JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { secondDriver ->
+                val first = Device(firstDriver, binding, remote, "legacy")
+                val second = Device(secondDriver, binding, remote, "recipient")
+                second.db.rssSearchSubscriptionQueries.insertSubscription(
+                    "Unrelated", "unrelated", null, null, 1, 1, 1, null, null, null, null, null, 0,
+                )
+                val id = second.db.rssSearchSubscriptionQueries.lastInsertedId().executeAsOne()
+                first.recordLegacyRssNote(id)
+                first.sync()
+                second.sync()
+                assertNull(second.notes.getNote(TargetType.RssSearch, id, 0))
+            }
+        }
+    }
+
+    private fun rssRelatedRecordsBackup(): YamiboBackupFile {
+        val sourceId = 50L
+        val identity = favoriteUpdateEventIdentity("RssSearch", sourceId, null, "RssSearch", listOf(123L),
+            false, 10, "New chapter", "Saved search")
+        return YamiboBackupFile(appVersionCode = 1, createdAt = 1,
+            favorites = BackupFavorites(
+                rssSubscriptions = listOf(BackupRssSearchSubscription(sourceId,
+                    rssSearchSubscriptionSyncId("portable", null), "Saved search", "portable", null, null, true, 1, 2)),
+                categories = listOf(BackupFavoriteCategory(10, "rss-category", "RSS", 0, 1, 1)),
+                collections = listOf(BackupFavoriteCollection(20, "rss-collection", 10, "Next", "default", 0, 1, 1)),
+                items = listOf(BackupFavoriteItem(30, "RssSearch", sourceId, "Saved search", null, null, null, null, 0, 1, 1)),
+                itemCategories = listOf(BackupFavoriteItemCategory(30, 10, 1)),
+                itemCollections = listOf(BackupFavoriteItemCollection(30, 20, 1)),
+            ),
+            notes = listOf(BackupDetailNote("RssSearch", sourceId, 0, "Subscription note", 1, 2)),
+            bookmarks = listOf(BackupBookMark("RssSearchThread", sourceId, 123, "Chapter", true, true, 1, 2)),
+            favoriteUpdates = BackupFavoriteUpdates(events = listOf(BackupFavoriteUpdateEvent(
+                identity.syncId, identity.sourceFingerprint, identity.sourceDiscriminator, "RssSearch", sourceId,
+                null, null, null, "Saved search", "Chapter", "RssSearch", "New chapter", listOf(123L),
+                null, 10, null, null, false,
+            ))),
+        )
+    }
+
+    private fun Device.assertRssRelatedRecords(): Long {
+        val id = db.rssSearchSubscriptionQueries.getAll().executeAsList().single { it.query == "portable" }.id
+        val favorite = db.localFavoriteItemQueries.getAll().executeAsList().single()
+        assertEquals(id, favorite.targetId)
+        assertEquals(favorite.id, db.localFavoriteItemCategoryCrossRefQueries.getAll().executeAsList().single().itemId)
+        assertEquals(favorite.id, db.localFavoriteItemCollectionCrossRefQueries.getAll().executeAsList().single().itemId)
+        assertEquals("Subscription note", db.detailNoteQueries.getByTarget("RssSearch", id, 0).executeAsOne().content)
+        assertEquals(id, db.localBookMarkQueries.getAll().executeAsList().single().parentId)
+        assertEquals(id, db.favoriteUpdateEventQueries.getAll().executeAsList().single().targetId)
+        return id
+    }
+
+    @Test
     fun confirmedOverwriteRemovesMoreThanTwentyRssSubscriptionsOnTheOtherDevice() = runBlocking {
         val remote = MemoryJournalRemote()
         val binding = SyncAccountBinding("test-account")
@@ -877,6 +1009,14 @@ class ReadingSettingSyncIntegrationTest {
         val covers = ContentCoverRepositoryImpl(db, settings)
         val chapters = ChapterStateRepositoryImpl(db, recorder)
         val notes = DetailNoteRepositoryImpl(db, recorder)
+        val bookmarks = me.thenano.yamibo.yamibo_app.repository.bookmark.BookMarkRepositoryImpl(db, recorder)
+
+        fun recordLegacyRssNote(localId: Long) {
+            recorder.record("detail-note", "RssSearch|$localId|0", SyncOperationKind.Put,
+                mapOf("targetType" to "RssSearch", "targetId" to localId.toString(), "authorId" to "0",
+                    "content" to "Legacy note", "createdAt" to "1", "updatedAt" to "2")) {}
+        }
+
         val favorites = FavoriteStoreRepositoryImpl(db, recorder)
         private val engine = OperationSyncEngine(store, remote, state, nowMillis = { 100L }, ownerId = { name })
 

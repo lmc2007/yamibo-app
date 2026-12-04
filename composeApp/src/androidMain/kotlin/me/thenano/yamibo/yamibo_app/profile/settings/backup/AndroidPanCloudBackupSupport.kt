@@ -12,6 +12,7 @@ import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudBackupStoragePro
 import me.thenano.yamibo.yamibo_app.repository.settings.AppSettingsRepository
 import me.thenano.yamibo.yamibo_app.repository.settings.MangaReaderSettingsRepository
 import me.thenano.yamibo.yamibo_app.repository.settings.NovelReaderSettingsRepository
+import me.thenano.yamibo.yamibo_app.store.AndroidUserStore
 import me.thenano.yamibo.yamibo_app.store.settings.AndroidSettingsStore
 import me.thenano.yamibo.yamibo_app.store.settings.EncryptedSettingsStore
 
@@ -39,6 +40,7 @@ internal object AndroidPanCloudBackupSupport {
             settingsRegistries = listOf(appSettingsRepository, novelSettingsRepository, mangaSettingsRepository),
             storageProvider = PanCloudBackupStorageProvider(apiClient, accountRepository),
             appVersionCode = AppVersion.VersionCode.toInt(),
+            currentSmartComicOwner = { AndroidUserStore(appContext).load()?.uid?.value?.toLong() },
         )
         return PanCloudBackupComponents(backupRepository, accountRepository)
     }

@@ -255,6 +255,7 @@ fun MainViewController() = ComposeUIViewController {
             settingsRegistries = listOf(appSettingsRepository, novelReaderSettingsRepository, mangaReaderSettingsRepository),
             storageProvider = backupStorageProvider,
             appVersionCode = AppVersion.VersionCode.toInt(),
+            currentSmartComicOwner = { authRepository.currentUser()?.uid?.value?.toLong() },
         )
     }
     remember(appSyncService, backupRepository) {
@@ -271,6 +272,7 @@ fun MainViewController() = ComposeUIViewController {
             settingsRegistries = listOf(appSettingsRepository, novelReaderSettingsRepository, mangaReaderSettingsRepository),
             storageProvider = PanCloudBackupStorageProvider(panCloudApiClient, panCloudAccountRepository),
             appVersionCode = AppVersion.VersionCode.toInt(),
+            currentSmartComicOwner = { authRepository.currentUser()?.uid?.value?.toLong() },
         )
     }
     androidx.compose.runtime.LaunchedEffect(appSyncService, panCloudApiClient, panCloudAccountRepository) {

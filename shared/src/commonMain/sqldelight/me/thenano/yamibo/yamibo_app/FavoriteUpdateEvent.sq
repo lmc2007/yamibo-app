@@ -27,6 +27,9 @@ UPDATE FavoriteUpdateEvent
 SET syncId = ?, sourceFingerprint = ?, sourceDiscriminator = ?
 WHERE id = ?;
 
+setTargetId:
+UPDATE FavoriteUpdateEvent SET targetId = ? WHERE syncId = ?;
+
 getBySyncId:
 SELECT * FROM FavoriteUpdateEvent
 WHERE syncId = ?;

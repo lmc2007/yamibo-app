@@ -87,9 +87,9 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
     ): YamiboResult<Long> {
         val keyword = normalizeKeyword(query)
         if (keyword.isBlank()) return YamiboResult.Failure("搜尋關鍵字不能為空白")
-        findBySearch(keyword, forumId)?.let { return YamiboResult.Success(it.id) }
-        val now = currentTimeMillis()
         val scopedForumId = searchPage.forumId ?: forumId
+        findBySearch(keyword, scopedForumId)?.let { return YamiboResult.Success(it.id) }
+        val now = currentTimeMillis()
         val scopedForumName = forumName ?: scopedForumId?.let { YamiboForum.toForumName(it) }
         var id = 0L
         recordSubscriptionMutation(

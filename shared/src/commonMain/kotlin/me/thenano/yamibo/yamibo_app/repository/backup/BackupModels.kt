@@ -7,6 +7,7 @@ import kotlinx.serialization.Serializable
 
 internal const val CURRENT_BACKUP_SCHEMA_VERSION = 1
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 internal data class YamiboBackupFile(
     val schemaVersion: Int = CURRENT_BACKUP_SCHEMA_VERSION,
@@ -18,6 +19,13 @@ internal data class YamiboBackupFile(
     val bookmarks: List<BackupBookMark> = emptyList(),
     val readingState: BackupReadingState = BackupReadingState(),
     val favoriteUpdates: BackupFavoriteUpdates = BackupFavoriteUpdates(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val smartComicProgress: BackupSmartComicProgress? = null,
+)
+
+@Serializable
+internal data class BackupSmartComicProgress(
+    val owner: Long,
+    val positions: Map<String, String>,
 )
 
 @Serializable

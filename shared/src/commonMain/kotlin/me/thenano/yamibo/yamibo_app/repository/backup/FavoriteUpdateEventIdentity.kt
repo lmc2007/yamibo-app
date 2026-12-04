@@ -43,3 +43,8 @@ internal fun favoriteUpdateEventIdentity(
         sourceDiscriminator = discriminator,
     )
 }
+
+internal fun BackupFavoriteUpdateEvent.identityForTarget(targetId: Long): FavoriteUpdateEventIdentity =
+    favoriteUpdateEventIdentity(
+        targetType, targetId, authorId, mode, detailIds, ambiguous, detectedAt, summary, title, sourceDiscriminator,
+    )

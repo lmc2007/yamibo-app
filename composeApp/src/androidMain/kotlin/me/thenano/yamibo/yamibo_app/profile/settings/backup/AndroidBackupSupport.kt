@@ -9,6 +9,7 @@ import me.thenano.yamibo.yamibo_app.repository.backup.BackupRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.settings.AppSettingsRepository
 import me.thenano.yamibo.yamibo_app.repository.settings.MangaReaderSettingsRepository
 import me.thenano.yamibo.yamibo_app.repository.settings.NovelReaderSettingsRepository
+import me.thenano.yamibo.yamibo_app.store.AndroidUserStore
 import me.thenano.yamibo.yamibo_app.store.settings.AndroidSettingsStore
 
 internal object AndroidBackupSupport {
@@ -25,6 +26,7 @@ internal object AndroidBackupSupport {
             settingsRegistries = listOf(appSettingsRepository, novelSettingsRepository, mangaSettingsRepository),
             storageProvider = AndroidBackupStorageProvider(appContext, appSettingsRepository),
             appVersionCode = AppVersion.VersionCode.toInt(),
+            currentSmartComicOwner = { AndroidUserStore(appContext).load()?.uid?.value?.toLong() },
         )
     }
 }

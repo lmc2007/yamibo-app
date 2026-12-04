@@ -318,6 +318,7 @@ class MainActivity : ComponentActivity() {
                     settingsRegistries = listOf(appSettingsRepository, novelReaderSettingsRepository, mangaReaderSettingsRepository),
                     storageProvider = backupStorageProvider,
                     appVersionCode = AppVersion.VersionCode.toInt(),
+                    currentSmartComicOwner = { authRepository.currentUser()?.uid?.value?.toLong() },
                 )
             }
             DisposableEffect(appSyncService, backupRepository) {
@@ -338,6 +339,7 @@ class MainActivity : ComponentActivity() {
                     settingsRegistries = listOf(appSettingsRepository, novelReaderSettingsRepository, mangaReaderSettingsRepository),
                     storageProvider = PanCloudBackupStorageProvider(panCloudApiClient, panCloudAccountRepository),
                     appVersionCode = AppVersion.VersionCode.toInt(),
+                    currentSmartComicOwner = { authRepository.currentUser()?.uid?.value?.toLong() },
                 )
             }
             LaunchedEffect(appSyncService, panCloudApiClient, panCloudAccountRepository) {

@@ -25,6 +25,9 @@ import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
 import me.thenano.yamibo.yamibo_app.repository.contentcover.normalizeCoverUrl
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncIdentityGenerator
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncMutationRecorder
+import me.thenano.yamibo.yamibo_app.repository.rss.RSS_SUBSCRIPTION_DOMAIN
+import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
+import me.thenano.yamibo.yamibo_app.repository.rss.rssSyncReferenceId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncDomainId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncEntityId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKind
@@ -970,10 +973,10 @@ class FavoriteStoreRepositoryImpl internal constructor(
         var completed = false
         var result: Any? = null
         recorder.recordCommand {
-            val before = captureSyncProjection()
+            val before = captureSyncProjection(includeRssSubscriptions = true)
             result = mutation()
             completed = true
-            val after = captureSyncProjection()
+            val after = captureSyncProjection(includeRssSubscriptions = true)
             projectionDiff(before, after, recorder)
         }
         check(completed) { "Favorite mutation did not complete" }
@@ -994,7 +997,7 @@ class FavoriteStoreRepositoryImpl internal constructor(
         }
     }
 
-    private fun captureSyncProjection(): Map<ProjectedEntityKey, ProjectedEntity> {
+    private fun captureSyncProjection(includeRssSubscriptions: Boolean = false): Map<ProjectedEntityKey, ProjectedEntity> {
         val categories = categoryQueries.getAll().executeAsList()
         val categorySyncIds = categories.mapNotNull { category ->
             category.syncId?.let { category.id to it }
@@ -1004,10 +1007,20 @@ class FavoriteStoreRepositoryImpl internal constructor(
             collection.syncId?.let { collection.id to it }
         }.toMap()
         val items = itemQueries.getAll().executeAsList()
-        val itemKeys = items.associate { item ->
-            item.id to favoriteItemEntityId(item.targetType, item.targetId, item.authorId)
+        val subscriptions = rssSubscriptionQueries.getAll().executeAsList().associate { subscription ->
+            subscription.id to rssSearchSubscriptionSyncId(subscription.query, subscription.forumId)
         }
+        val itemKeys = items.mapNotNull { item ->
+            val targetId = if (item.targetType == FavoriteTargetType.RssSearch.name) {
+                subscriptions[item.targetId]?.let(::rssSyncReferenceId) ?: return@mapNotNull null
+            } else item.targetId
+            item.id to favoriteItemEntityId(item.targetType, targetId, item.authorId)
+        }.toMap()
         val result = linkedMapOf<ProjectedEntityKey, ProjectedEntity>()
+        if (includeRssSubscriptions) {
+            // Favorite mutations can delete subscriptions. Creation and updates belong to the RSS repository.
+            subscriptions.values.forEach { result.putEntity(RSS_SUBSCRIPTION_DOMAIN, it, emptyMap()) }
+        }
 
         categories.forEach { category ->
             val syncId = category.syncId ?: return@forEach
@@ -1039,13 +1052,11 @@ class FavoriteStoreRepositoryImpl internal constructor(
             )
         }
         items.forEach { item ->
+            val itemKey = itemKeys[item.id] ?: return@forEach
             result.putEntity(
                 domain = "favorite.item",
-                entityId = favoriteItemEntityId(item.targetType, item.targetId, item.authorId),
-                fields = mapOf(
-                    "targetType" to item.targetType,
-                    "targetId" to item.targetId.toString(),
-                    "authorId" to item.authorId.toString(),
+                entityId = itemKey,
+                fields = itemIdentityFields(itemKey) + mapOf(
                     "title" to item.title,
                     "coverUrl" to item.coverUrl,
                     "lastUpdatedTime" to item.lastUpdatedTime?.toString(),
@@ -1097,7 +1108,7 @@ class FavoriteStoreRepositoryImpl internal constructor(
             val old = before[key]
             val new = after[key]
             val change = when {
-                old == null && new != null -> new.toDraft(
+                old == null && new != null && key.domain != RSS_SUBSCRIPTION_DOMAIN -> new.toDraft(
                     if (new.relation) SyncOperationKind.RelationAdd else SyncOperationKind.Put,
                 )
                 old != null && new == null -> old.toDraft(

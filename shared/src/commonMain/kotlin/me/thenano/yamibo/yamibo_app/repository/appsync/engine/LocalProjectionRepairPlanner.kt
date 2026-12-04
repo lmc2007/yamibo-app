@@ -81,7 +81,11 @@ internal class LocalProjectionRepairPlanner {
         current: ResolvedSyncEntity?,
         firstJoin: Boolean,
     ): Boolean {
-        if (current == null || local.domainId.value != "settings") return false
+        if (current == null) return false
+        if (local.hasCanonicalRssReference()) {
+            return firstJoin || current.tombstone != null || current.relationPresent == false
+        }
+        if (local.domainId.value != "settings") return false
         // A first join can fill missing preferences without treating an older local value
         // as a new edit made after the device observed the cloud.
         if (firstJoin) return true
@@ -93,6 +97,7 @@ internal class LocalProjectionRepairPlanner {
     }
 
     private fun isMigratedFamily(local: LocalSyncOperationDraft): Boolean {
+        if (local.hasCanonicalRssReference()) return true
         if (local.domainId.value != "settings") return false
         val key = local.entityId.value
         return key.startsWith(CHAPTER_SETTING_PREFIX) ||
@@ -100,6 +105,12 @@ internal class LocalProjectionRepairPlanner {
             key.startsWith("imagereadermodeoverride.") ||
             key.startsWith(CONTENT_COVER_PREFERENCE_PREFIX) ||
             SmartComicSyncKey.decode(key) != null
+    }
+
+    private fun LocalSyncOperationDraft.hasCanonicalRssReference(): Boolean = when (fields["targetType"]) {
+        "RssSearch" -> fields["targetId"]?.toLongOrNull()?.let { it < 0 } == true
+        "RssSearchThread" -> fields["parentId"]?.toLongOrNull()?.let { it < 0 } == true
+        else -> false
     }
 
     private fun matches(
