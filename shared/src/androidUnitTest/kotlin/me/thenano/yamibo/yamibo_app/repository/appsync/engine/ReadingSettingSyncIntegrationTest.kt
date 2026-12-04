@@ -10,6 +10,9 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import me.thenano.yamibo.yamibo_app.repository.BackupRepository
+import me.thenano.yamibo.yamibo_app.repository.RssSearchSubscriptionRepository
+import me.thenano.yamibo.yamibo_app.repository.TagRepository
+import me.thenano.yamibo.yamibo_app.repository.ThreadRepository
 import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType.ThreadPost
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupBookMark
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupChapterState
@@ -20,6 +23,11 @@ import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteItem
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteItemCategory
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteItemCollection
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavorites
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteUpdates
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteUpdateEvent
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteUpdateFidFilter
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteUpdateCategoryFilter
+import me.thenano.yamibo.yamibo_app.repository.backup.favoriteUpdateEventIdentity
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupImageReadingHistory
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupReadingTimeStat
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupRssSearchReadingHistory
@@ -51,11 +59,13 @@ import me.thenano.yamibo.yamibo_app.repository.contentcover.contentCoverPreferen
 import me.thenano.yamibo.yamibo_app.repository.contentcover.migrateLegacyContentCoverSettings
 import me.thenano.yamibo.yamibo_app.repository.detailnote.DetailNoteRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteStoreRepositoryImpl
+import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteUpdateRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.settings.ImageReaderModeSyncKeys
 import me.thenano.yamibo.yamibo_app.repository.settings.ReadingMode
 import me.thenano.yamibo.yamibo_app.repository.settings.SyncingImageReaderModeOverrideRepository
 import me.thenano.yamibo.yamibo_app.store.appsync.SqlDelightAppSyncOperationStore
 import me.thenano.yamibo.yamibo_app.store.settings.SettingsStore
+import java.lang.reflect.Proxy
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -535,6 +545,55 @@ class ReadingSettingSyncIntegrationTest {
         }
     }
 
+    @Test
+    fun restoreSynchronizesFavoriteUpdateEventsAndResetsOmittedFilters() = runBlocking {
+        val binding = SyncAccountBinding("test-account")
+        val remote = MemoryJournalRemote()
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { firstDriver ->
+            JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { secondDriver ->
+                val first = Device(firstDriver, binding, remote, "first")
+                val second = Device(secondDriver, binding, remote, "second")
+                val category = BackupFavoriteCategory(10, "category-updates", "Updates", 0, 1, 1)
+                val identity = favoriteUpdateEventIdentity("ThreadNovel", 42, null, "Novel", listOf(43),
+                    false, 10, "New chapter", "Story")
+                val event = BackupFavoriteUpdateEvent(
+                    identity.syncId, identity.sourceFingerprint, identity.sourceDiscriminator,
+                    "ThreadNovel", 42, null, 44, "Forum", "Story", "Chapter", "Novel", "New chapter",
+                    listOf(43), null, 10, 11, null, false,
+                )
+                val backup = YamiboBackupFile(appVersionCode = 1, createdAt = 1,
+                    favorites = BackupFavorites(categories = listOf(category)),
+                    favoriteUpdates = BackupFavoriteUpdates(listOf(event), listOf(BackupFavoriteUpdateFidFilter(44, false)),
+                        listOf(BackupFavoriteUpdateCategoryFilter("category-updates", false))),
+                )
+                first.backup(backup).restoreBackup("fixture", BackupRepository.RestoreMode.Merge).getOrThrow()
+                first.sync()
+                second.sync()
+                assertEquals(11L, second.db.favoriteUpdateEventQueries.getAll().executeAsList().single().readAt)
+                assertEquals(0L, second.db.favoriteUpdateFidChoiceQueries.getAll().executeAsList().single().enabled)
+                assertEquals(0L, second.db.favoriteUpdateCategoryChoiceQueries.getAll().executeAsList().single().enabled)
+
+                first.backup(backup.copy(favoriteUpdates = BackupFavoriteUpdates()))
+                    .restoreBackup("fixture", BackupRepository.RestoreMode.Overwrite).getOrThrow()
+                first.sync()
+                second.sync()
+                assertTrue(second.db.favoriteUpdateEventQueries.getAll().executeAsList().isEmpty())
+                assertEquals(1L, second.db.favoriteUpdateFidChoiceQueries.getAll().executeAsList().single().enabled)
+                assertEquals(1L, second.db.favoriteUpdateCategoryChoiceQueries.getAll().executeAsList().single().enabled)
+
+                first.backup(backup).restoreBackup("fixture", BackupRepository.RestoreMode.Merge).getOrThrow()
+                first.sync()
+                second.sync()
+                val localEvent = first.db.favoriteUpdateEventQueries.getAll().executeAsList().single()
+                first.createFavoriteUpdatesRepository().dismissEvent(localEvent.id)
+                first.sync()
+                second.sync()
+                assertEquals(first.db.favoriteUpdateEventQueries.getById(localEvent.id).executeAsOne().dismissedAt,
+                    second.db.favoriteUpdateEventQueries.getAll().executeAsList().single().dismissedAt)
+            }
+        }
+    }
+
     private class Device(
         driver: JdbcSqliteDriver,
         private val binding: SyncAccountBinding,
@@ -556,6 +615,15 @@ class ReadingSettingSyncIntegrationTest {
         val notes = DetailNoteRepositoryImpl(db, recorder)
         val favorites = FavoriteStoreRepositoryImpl(db, recorder)
         private val engine = OperationSyncEngine(store, remote, state, nowMillis = { 100L }, ownerId = { name })
+
+        fun createFavoriteUpdatesRepository() = FavoriteUpdateRepositoryImpl(
+            db, favorites, unusedRepository<ThreadRepository>(), unusedRepository<TagRepository>(),
+            unusedRepository<RssSearchSubscriptionRepository>(), recorder,
+        )
+
+        private inline fun <reified T> unusedRepository(): T = Proxy.newProxyInstance(
+            T::class.java.classLoader, arrayOf(T::class.java),
+        ) { _, method, _ -> error("Unexpected repository call: ${method.name}") } as T
 
         fun pendingOperations() = store.pendingOperations()
 

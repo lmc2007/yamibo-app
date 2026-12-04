@@ -300,6 +300,7 @@ class FavoriteUpdateRepositoryImpl internal constructor(
             LocalSyncOperationDraft(
                 domainId = SyncDomainId(EVENT_DOMAIN),
                 entityId = SyncEntityId(it.syncId),
+                entityGeneration = mutationRecorder?.currentGeneration(EVENT_DOMAIN, it.syncId, recreate = false) ?: 1L,
                 kind = SyncOperationKind.Patch,
                 fields = mapOf("dismissedAt" to now.toString()),
             )
@@ -951,7 +952,10 @@ class FavoriteUpdateRepositoryImpl internal constructor(
         if (recorder == null) {
             mutation()
         } else {
-            recorder.record(domain, entityId, kind, fields) { mutation() }
+            recorder.record(
+                domain, entityId, kind, fields,
+                entityGeneration = recorder.currentGeneration(domain, entityId, recreate = kind == SyncOperationKind.Put),
+            ) { mutation() }
         }
     }
 

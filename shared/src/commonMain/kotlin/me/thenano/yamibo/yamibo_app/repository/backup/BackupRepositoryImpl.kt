@@ -377,24 +377,32 @@ class BackupRepositoryImpl(
         BackupReadingTimeStat(it.dateKey, it.durationMillis, it.updatedAt)
     }
 
-    private fun snapshotReadingRecords(): Map<Pair<SyncDomainId, SyncEntityId>, LocalSyncOperationDraft> =
-        (snapshotNotes().map { it.toSyncDraft() } + snapshotBookmarks().map { it.toSyncDraft() } +
-            snapshotReadingTimes().map { it.toSyncDraft() } + BackupSnapshotMigrationPlanner().planReadingHistory(
-                snapshotReadingHistory(), rssChapterParentsByLocalId(),
-            ).drafts).associateBy { it.domainId to it.entityId }
+    private fun snapshotRestorableRecords(): Map<Pair<SyncDomainId, SyncEntityId>, LocalSyncOperationDraft> {
+        val planner = BackupSnapshotMigrationPlanner()
+        return buildList {
+            snapshotNotes().forEach { add(it.toSyncDraft()) }
+            snapshotBookmarks().forEach { add(it.toSyncDraft()) }
+            snapshotReadingTimes().forEach { add(it.toSyncDraft()) }
+            addAll(planner.planReadingHistory(snapshotReadingHistory(), rssChapterParentsByLocalId()).drafts)
+            addAll(planner.planFavoriteUpdates(createFavoriteUpdateSnapshot()))
+        }.associateBy { it.domainId to it.entityId }
+    }
 
-    private fun recordRestoredReadingRecords(
+    private fun recordRestoredRecords(
         recorder: AppSyncMutationRecorder,
         before: Map<Pair<SyncDomainId, SyncEntityId>, LocalSyncOperationDraft>,
         mode: BackupRepository.RestoreMode,
     ) {
-        val after = snapshotReadingRecords()
+        if (mode == BackupRepository.RestoreMode.Overwrite) restoreDefaultUpdateChoices(before.values)
+        val after = snapshotRestorableRecords()
         recorder.recordBatch(after.filter { (key, draft) -> before[key] != draft }.values.map { draft ->
             draft.copy(entityGeneration = recorder.currentGeneration(draft.domainId.value, draft.entityId.value))
         }) {}
 
         if (mode == BackupRepository.RestoreMode.Overwrite) {
-            val removals = (before.keys - after.keys).map { (domain, entity) ->
+            val removals = (before.keys - after.keys).filterNot { (domain, _) ->
+                domain.value == "favorite.update-fid-filter" || domain.value == "favorite.update-category-filter"
+            }.map { (domain, entity) ->
                 LocalSyncOperationDraft(
                     domainId = domain,
                     entityId = entity,
@@ -403,7 +411,27 @@ class BackupRepositoryImpl(
                     entityGeneration = recorder.currentGeneration(domain.value, entity.value, recreate = false),
                 )
             }
-            recorder.recordAuthorizedDeleteBatch(removals, "backup:overwrite-reading-records") {}
+            recorder.recordAuthorizedDeleteBatch(removals, "backup:overwrite-records") {}
+        }
+    }
+
+    private fun restoreDefaultUpdateChoices(before: Collection<LocalSyncOperationDraft>) {
+        val currentFids = updateFidChoiceQueries.getAll().executeAsList().mapTo(hashSetOf()) { it.fid }
+        val currentCategories = updateCategoryChoiceQueries.getAll().executeAsList().mapTo(hashSetOf()) { it.categorySyncId }
+        val now = currentTimeMillis()
+        before.filter { it.fields["enabled"] == "false" }.forEach { draft ->
+            when (draft.domainId.value) {
+                "favorite.update-fid-filter" -> {
+                    val fid = requireNotNull(draft.fields["fid"]).toLong()
+                    if (fid !in currentFids) updateFidChoiceQueries.upsertChoice(fid, 1L, null, now)
+                }
+                "favorite.update-category-filter" -> {
+                    val categorySyncId = requireNotNull(draft.fields["categorySyncId"])
+                    if (categorySyncId !in currentCategories) {
+                        updateCategoryChoiceQueries.upsertChoice(categorySyncId, 1L, null, now)
+                    }
+                }
+            }
         }
     }
 
@@ -653,7 +681,7 @@ class BackupRepositoryImpl(
                 val recordRestoredFavorites = recorder?.let {
                     FavoriteStoreRepositoryImpl(db, it).captureBackupRestoreSync(mode == BackupRepository.RestoreMode.Overwrite)
                 }
-                val readingRecordsBeforeRestore = recorder?.let { snapshotReadingRecords() }
+                val recordsBeforeRestore = recorder?.let { snapshotRestorableRecords() }
                 val overwrittenSubscriptions = if (mode == BackupRepository.RestoreMode.Overwrite && recorder != null) {
                     rssChapterParentsByLocalId().values.toSet()
                 } else {
@@ -1061,15 +1089,14 @@ class BackupRepositoryImpl(
                 }
                 readingTimeQueries.upsert(it.dateKey, it.durationMillis, it.updatedAt)
             }
-            if (recorder != null && readingRecordsBeforeRestore != null) {
-                recordRestoredReadingRecords(recorder, readingRecordsBeforeRestore, mode)
-            }
-
             restoreFavoriteUpdates(
                 backup = backup,
                 categoryIdMap = categoryIdMap,
                 mode = mode,
             )
+            if (recorder != null && recordsBeforeRestore != null) {
+                recordRestoredRecords(recorder, recordsBeforeRestore, mode)
+            }
             restoreFailureInjector?.invoke("before-commit")
             }
         } catch (error: Throwable) {
@@ -1276,8 +1303,9 @@ class BackupRepositoryImpl(
             .eachCount()
         backup.favoriteUpdates.categoryFilters.forEach { filter ->
             val (localId, name) = categoryBySyncId[filter.categorySyncId] ?: return@forEach
+            val categorySyncId = categoryQueries.getById(localId).executeAsOneOrNull()?.syncId ?: return@forEach
             updateCategoryChoiceQueries.upsertChoice(
-                categorySyncId = filter.categorySyncId,
+                categorySyncId = categorySyncId,
                 enabled = if (filter.enabled) 1L else 0L,
                 winnerOperationId = null,
                 updatedAt = now,
