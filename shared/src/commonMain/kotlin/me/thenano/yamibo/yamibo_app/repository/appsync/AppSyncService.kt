@@ -404,7 +404,7 @@ class AppSyncService(
         apiClient: PanCloudApiClient,
         accountRepository: PanCloudAccountRepository,
     ) {
-        panCloudRemote = PanCloudJournalRemote(apiClient, accountRepository)
+        panCloudRemote = PanCloudJournalRemote(apiClient, accountRepository, recoveryStore = recoveryStore)
     }
 
     suspend fun switchBackend(backend: AppSyncBackend): AppSyncServiceStatus = backendOperationLock.withLock {

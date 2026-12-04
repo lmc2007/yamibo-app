@@ -4,6 +4,9 @@ import kotlinx.serialization.json.Json
 import me.thenano.yamibo.yamibo_app.Database
 import me.thenano.yamibo.yamibo_app.AppSyncRecoverySession as DatabaseRecoverySession
 import me.thenano.yamibo.yamibo_app.repository.appsync.domain.stableAppSyncFingerprint
+import me.thenano.yamibo.yamibo_app.repository.appsync.engine.SqlDelightSyncDomainStateAdapter
+import me.thenano.yamibo.yamibo_app.repository.appsync.engine.SyncDomainMaterializer
+import me.thenano.yamibo.yamibo_app.repository.appsync.engine.ResolvedSyncEntity
 import me.thenano.yamibo.yamibo_app.repository.appsync.model.AppSyncRecoveryPhase
 import me.thenano.yamibo.yamibo_app.repository.appsync.model.AppSyncRecoveryMode
 import me.thenano.yamibo.yamibo_app.repository.appsync.model.AppSyncRecoverySegmentWrite
@@ -15,6 +18,9 @@ import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncIdentityGen
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperation
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationCodec
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncCausalContext
+import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncSequence
+import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncReplicaKey
+import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationId
 
 internal class SqlDelightAppSyncRecoveryStore(
     private val db: Database,
@@ -96,6 +102,12 @@ internal class SqlDelightAppSyncRecoveryStore(
                 require(existing.acknowledgedSourceOperationIds == acknowledgedSourceOperationIds)
                 require(existing.replacementFingerprint == replacementFingerprint)
                 require(existing.mode == mode)
+                val installation = requireNotNull(SqlDelightAppSyncOperationStore(db, json).installation())
+                require(installation.accountBinding == accountBinding &&
+                    installation.deviceId == existing.sourceDeviceId &&
+                    installation.deviceEpoch == existing.sourceDeviceEpoch) {
+                    "Recovery session belongs to a different installation"
+                }
                 return existing
             }
         }
@@ -326,18 +338,44 @@ internal class SqlDelightAppSyncRecoveryStore(
         })
     }
 
-    fun activateCommittedRecovery(sessionId: String, activatedAtEpochMillis: Long) {
+    fun activateVerifiedPanCloudRecovery(sessionId: String, activatedAtEpochMillis: Long) {
+        db.transaction {
+            val session = requireSession(sessionId)
+            require(session.mode == AppSyncRecoveryMode.LegacyShadow)
+            require(session.phase == AppSyncRecoveryPhase.PublishingSegments)
+            transition(sessionId, session.phase, AppSyncRecoveryPhase.ActivatingLocal, activatedAtEpochMillis)
+            activateCommittedRecovery(sessionId, activatedAtEpochMillis, panCloud = true)
+        }
+    }
+
+    fun completePanCloudRecoveryWithoutPublication(sessionId: String, completedAtEpochMillis: Long) {
+        db.transaction {
+            val session = requireSession(sessionId)
+            require(session.mode == AppSyncRecoveryMode.LegacyShadow)
+            require(session.phase in setOf(AppSyncRecoveryPhase.Classifying, AppSyncRecoveryPhase.Staging))
+            require(shadowOperations(sessionId).isEmpty())
+            transition(sessionId, session.phase, AppSyncRecoveryPhase.ActivatingLocal, completedAtEpochMillis)
+            activateCommittedRecovery(sessionId, completedAtEpochMillis, panCloud = true, allowEmptyShadow = true)
+        }
+    }
+
+    fun activateCommittedRecovery(
+        sessionId: String,
+        activatedAtEpochMillis: Long,
+        panCloud: Boolean = false,
+        allowEmptyShadow: Boolean = false,
+    ) {
         val session = requireSession(sessionId)
         require(session.mode == AppSyncRecoveryMode.LegacyShadow)
-        require(session.phase == AppSyncRecoveryPhase.ActivatingLocal && session.indexCommitted)
-        val rootBlogId = requireNotNull(session.rootBlogId)
-        val rootFingerprint = requireNotNull(session.rootFingerprint)
+        require(session.phase == AppSyncRecoveryPhase.ActivatingLocal && (panCloud || session.indexCommitted))
+        val rootBlogId = if (panCloud) null else requireNotNull(session.rootBlogId)
+        val rootFingerprint = if (panCloud) null else requireNotNull(session.rootFingerprint)
         val installation = requireNotNull(SqlDelightAppSyncOperationStore(db, json).installation())
         require(installation.accountBinding == session.accountBinding)
         require(installation.deviceId == session.sourceDeviceId)
         require(installation.deviceEpoch == session.sourceDeviceEpoch)
         val shadow = shadowOperations(sessionId)
-        require(shadow.isNotEmpty())
+        require(shadow.isNotEmpty() || (panCloud && allowEmptyShadow))
         require(shadow.map { it.sequence.value } ==
             (session.targetFirstSequence until session.targetFirstSequence + shadow.size).toList()
         ) { "Shadow operation sequence is not deterministic or contiguous" }
@@ -380,7 +418,67 @@ internal class SqlDelightAppSyncRecoveryStore(
             if (superseded.isNotEmpty()) {
                 queries.markOperationsSupersededByRecovery(superseded.toList())
             }
-            queries.upsertRemoteBlog(
+            val concurrent = SqlDelightAppSyncOperationStore(db, json).pendingOperations()
+                .filter { it.deviceId == session.sourceDeviceId && it.deviceEpoch == session.sourceDeviceEpoch &&
+                    it.operationId.value !in session.sourceOperationIds }
+                .sortedBy { it.sequence.value }
+            val targetReplica = SyncReplicaKey(session.targetDeviceId, session.targetDeviceEpoch)
+            val rebased = concurrent.mapIndexed { index, source ->
+                val sequence = SyncSequence(session.targetFirstSequence + shadow.size + index)
+                source.copy(
+                    operationId = SyncOperation.idFor(session.targetDeviceId, session.targetDeviceEpoch, sequence),
+                    deviceId = session.targetDeviceId,
+                    deviceEpoch = session.targetDeviceEpoch,
+                    sequence = sequence,
+                    causalContext = source.causalContext
+                        .advance(source.replicaKey, source.sequence)
+                        .let { context ->
+                            shadow.lastOrNull()?.let { context.advance(targetReplica, it.sequence) } ?: context
+                        },
+                )
+            }
+            rebased.forEach { operation ->
+                queries.insertOutboxOperation(
+                    operationId = operation.operationId.value,
+                    deviceId = operation.deviceId.value,
+                    deviceEpoch = operation.deviceEpoch.value,
+                    sequence = operation.sequence.value,
+                    accountBinding = operation.accountBinding.value,
+                    domainId = operation.domainId.value,
+                    entityId = operation.entityId.value,
+                    entityGeneration = operation.entityGeneration,
+                    kind = operation.kind.name,
+                    fieldsJson = json.encodeToString(operation.fields),
+                    causalContextJson = json.encodeToString(SyncCausalContext.serializer(), operation.causalContext),
+                    createdAtEpochMillis = operation.createdAtEpochMillis,
+                    origin = operation.origin.name,
+                    bulkDeleteAuthorizationId = operation.bulkDeleteAuthorizationId,
+                    schemaVersion = operation.schemaVersion.toLong(),
+                    lifecycle = AppSyncOperationLifecycle.PendingLocal.toDb(),
+                    acknowledgedAtEpochMillis = null,
+                )
+            }
+            if (concurrent.isNotEmpty()) {
+                queries.markOperationsSupersededByRecovery(concurrent.map { it.operationId.value })
+            }
+            val state = SqlDelightSyncDomainStateAdapter(
+                db = db,
+                materializer = object : SyncDomainMaterializer {
+                    override fun apply(entity: ResolvedSyncEntity) = Unit
+                    override fun reconcileProjections() = Unit
+                },
+                nowMillis = { activatedAtEpochMillis },
+            )
+            val obsoleteIds = (superseded + concurrent.map { it.operationId.value })
+                .mapTo(hashSetOf()) { SyncOperationId(it) }
+            state.replaceRecoveryOperations(obsoleteIds, shadow + rebased)
+            val previousWatermark = queries.getCausalWatermark(targetReplica.stableKey)
+                .executeAsOneOrNull()?.sequence ?: 0L
+            val verifiedSequence = shadow.lastOrNull()?.sequence?.value
+            if (verifiedSequence != null && verifiedSequence > previousWatermark) {
+                queries.upsertCausalWatermark(targetReplica.stableKey, verifiedSequence)
+            }
+            if (rootBlogId != null && rootFingerprint != null) queries.upsertRemoteBlog(
                 remoteKey = "recovery-root:${session.generationId}",
                 kind = AppSyncRemoteBlogKind.JournalRoot.name.uppercase(),
                 blogId = rootBlogId,
@@ -394,7 +492,7 @@ internal class SqlDelightAppSyncRecoveryStore(
                 deviceId = session.targetDeviceId.value,
                 deviceEpoch = session.targetDeviceEpoch.value,
                 writerNonce = session.targetWriterNonce.value,
-                nextSequence = session.targetFirstSequence + shadow.size,
+                nextSequence = session.targetFirstSequence + shadow.size + concurrent.size,
                 journalBlogId = rootBlogId,
                 lastVerifiedHeartbeatAt = activatedAtEpochMillis,
                 deviceId_ = session.sourceDeviceId.value,

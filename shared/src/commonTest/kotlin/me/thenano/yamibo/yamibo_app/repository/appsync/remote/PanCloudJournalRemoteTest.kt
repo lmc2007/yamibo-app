@@ -141,6 +141,15 @@ class PanCloudJournalRemoteTest {
         }
     }
 
+    @Test
+    fun authoritativeDiscoveryRejectsCorruptJournalInsteadOfTreatingItAsAbsent() = runBlocking {
+        val harness = Harness()
+        harness.files += FileEntry("broken", "journal-legacy.json", 1, "not a valid journal")
+        val loaded = harness.remote.loadJournals(SyncAccountBinding("account-1"), forceDiscovery = true)
+        assertIs<AppSyncJournalLoadResult.RetryableFailure>(loaded)
+        Unit
+    }
+
     private val accountBinding = SyncAccountBinding("account-1")
 
     private fun emptyJournalPayload() = AppSyncJournalPayload(
