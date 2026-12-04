@@ -11,8 +11,10 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.runBlocking
+import me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncJournalRemote
 import me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncJournalLoadResult
 import me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncJournalPublishResult
+import me.thenano.yamibo.yamibo_app.repository.appsync.engine.LoadedAppSyncJournal
 import me.thenano.yamibo.yamibo_app.repository.appsync.engine.OperationReducer
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncAccountBinding
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncCausalContext
@@ -28,6 +30,7 @@ import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncWriterNonce
 import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudAccountRepository
 import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudApiClient
 import me.thenano.yamibo.yamibo_app.repository.settings.AppSettingsRepository
+import me.thenano.yamibo.yamibo_app.repository.settings.AppSyncBackend
 import me.thenano.yamibo.yamibo_app.repository.settings.ImageReaderModeSyncKeys
 import me.thenano.yamibo.yamibo_app.repository.settings.ReadingMode
 import me.thenano.yamibo.yamibo_app.store.settings.SettingsStore
@@ -151,6 +154,50 @@ class PanCloudJournalRemoteTest {
         observed = SyncCausalContext(),
         heartbeatAtEpochMillis = 0,
     )
+
+    @Test
+    fun selectedPanCloudWaitsUntilAttachedAndNeverSendsOperationsToForum() = runBlocking {
+        val forum = RecordingRemote()
+        val pan = RecordingRemote()
+        var attached: AppSyncJournalRemote? = null
+        var choice = AppSyncBackend.PAN_CLOUD
+        val remote = SwitchableAppSyncJournalRemote(forum, { attached }, { choice })
+        val hash = FormHash("test-form-hash")
+
+        assertIs<AppSyncJournalLoadResult.RetryableFailure>(remote.loadJournals(accountBinding, true))
+        assertIs<AppSyncJournalPublishResult.Unknown>(remote.publishOwnJournal(emptyJournalPayload(), null, hash))
+        assertIs<AppSyncCloudResetResult.RetryableFailure>(remote.deleteAllVerifiedSyncData(accountBinding, hash))
+        assertEquals(emptyList(), forum.calls)
+
+        attached = pan
+        remote.loadJournals(accountBinding, true)
+        remote.publishOwnJournal(emptyJournalPayload(), null, hash)
+        assertEquals(listOf("load", "publish"), pan.calls)
+        assertEquals(emptyList(), forum.calls)
+
+        choice = AppSyncBackend.FORUM
+        remote.loadJournals(accountBinding, false)
+        assertEquals(listOf("load"), forum.calls)
+    }
+
+    private class RecordingRemote : AppSyncJournalRemote {
+        val calls = mutableListOf<String>()
+
+        override suspend fun loadJournals(accountBinding: SyncAccountBinding, forceDiscovery: Boolean): AppSyncJournalLoadResult {
+            calls += "load"
+            return AppSyncJournalLoadResult.Success(emptyList())
+        }
+
+        override suspend fun publishOwnJournal(payload: AppSyncJournalPayload, expectedFingerprint: String?, formHash: FormHash): AppSyncJournalPublishResult {
+            calls += "publish"
+            return AppSyncJournalPublishResult.Verified(LoadedAppSyncJournal("1", "fingerprint", payload))
+        }
+
+        override suspend fun deleteAllVerifiedSyncData(accountBinding: SyncAccountBinding, formHash: FormHash): AppSyncCloudResetResult {
+            calls += "delete"
+            return AppSyncCloudResetResult.Verified(1)
+        }
+    }
 
     @Test
     fun loadJournalsUsesCacheWhenUnchanged() = runBlocking {

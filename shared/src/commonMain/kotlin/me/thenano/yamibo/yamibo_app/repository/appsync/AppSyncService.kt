@@ -391,7 +391,7 @@ class AppSyncService(
         return SwitchableAppSyncJournalRemote(
             forumRemote = forum,
             panCloudRemoteProvider = { panCloudRemote },
-            backendProvider = { settings.appSyncBackend.getValue() },
+            backendProvider = settings.appSyncBackend::loadFromStore,
         )
     }
 
