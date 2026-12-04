@@ -1,8 +1,8 @@
 {
   "channel": "stable",
-  "versionName": "0.1.0",
-  "versionCode": 25,
+  "versionName": "0.1.01",
+  "versionCode": 26,
   "isReady": false,
-  "releaseNotes": "add cancellable task removal and batch content management",
+  "releaseNotes": "Complete RSS and Smart Comic sync coverage",
   "assets": []
 }

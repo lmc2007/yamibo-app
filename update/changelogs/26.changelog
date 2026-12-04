@@ -1,0 +1,28 @@
+# stable-0.1.01
+
+其他 :
+- Complete RSS and Smart Comic sync coverage
+- Include committed board preferences in AppSync snapshots
+- Keep deleted AppSync settings clear despite stale local values
+- Preserve enum preferences across mixed AppSync versions
+- Preserve cloud preferences during AppSync admission
+- Rebind AppSync installations when changing backend
+- Keep AppSync requests on the selected backend during startup
+- Refresh favorites after AppSync and validate restored updates
+- Synchronize favorite updates and restored filter choices
+- Synchronize reader history restored from backups
+- Sync restored favorite groups and memberships
+- Sync notes bookmarks and reading time restored from backup
+- Respect replica sequence when merging offline changes
+- Refresh open chapter lists after background AppSync
+- Verify forum journal writes before acknowledging AppSync
+- Replay recreated AppSync settings before their updates
+- Show what Yamibo cloud sync includes
+- Validate independent AppSync deletion batches separately
+- Sync restored RSS subscriptions with chapter state
+- Synchronize chapter progress restored from backups
+- Use theme-aware actions in the backup restore dialog
+- Sync reader settings safely when restoring backups
+- Verify reader settings through both AppSync remotes
+- Add AppSync iOS simulator validation entry
+- Expand AppSync coverage for reader preferences and progress
