@@ -108,6 +108,12 @@ internal class LocalProjectionRepairPlanner {
     ): Boolean {
         if (current == null || current.tombstone != null) return false
         if (local.kind == SyncOperationKind.RelationAdd && current.relationPresent != true) return false
-        return local.fields.all { (field, value) -> current.fields[field]?.value == value }
+        return local.fields.all { (field, value) ->
+            val resolved = current.fields[field]?.value
+            resolved == value || (
+                local.domainId.value == "settings" && field == "type" &&
+                    (value == "enum" && resolved == "string" || value == "string" && resolved == "enum")
+            )
+        }
     }
 }

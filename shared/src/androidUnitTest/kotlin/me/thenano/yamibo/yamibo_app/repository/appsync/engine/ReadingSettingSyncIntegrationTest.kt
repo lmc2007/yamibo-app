@@ -67,6 +67,7 @@ import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteStoreRepositoryI
 import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteUpdateRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.settings.AppLanguage
 import me.thenano.yamibo.yamibo_app.repository.settings.AppSettingsRepository
+import me.thenano.yamibo.yamibo_app.repository.settings.core.SettingsRegistry
 import me.thenano.yamibo.yamibo_app.repository.settings.AppThemeMode
 import me.thenano.yamibo.yamibo_app.repository.settings.AppSyncBackend
 import me.thenano.yamibo.yamibo_app.repository.settings.ImageReaderModeSyncKeys
@@ -786,6 +787,31 @@ class ReadingSettingSyncIntegrationTest {
         }
     }
 
+    @Test
+    fun olderDeviceSnapshotKeepsFutureThemeValueAndDoesNotQueueADefault() = runBlocking {
+        val binding = SyncAccountBinding("test-account")
+        val remote = MemoryJournalRemote()
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { newDriver ->
+            JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { oldDriver ->
+                val newer = Device(newDriver, binding, remote, "newer")
+                val older = Device(oldDriver, binding, remote, "older")
+                val registry = AppSettingsRepository(older.settings)
+                val themeKey = registry.themeMode.storageKey
+                newer.settings.putString(themeKey, "FUTURE_MODE")
+                newer.sync()
+                older.sync()
+                assertEquals(registry.themeMode.default, registry.themeMode.getValue())
+
+                val repository = older.backup(YamiboBackupFile(appVersionCode = 1, createdAt = 1),
+                    settingsRegistries = listOf(registry))
+                val snapshot = repository.createAppSyncSnapshot(null)
+                assertEquals("FUTURE_MODE", snapshot.settings.single { it.key == themeKey }.value)
+                val drafts = BackupSnapshotMigrationPlanner().plan(snapshot)
+                assertEquals(emptyList(), LocalProjectionRepairPlanner().plan(drafts, older.state.currentState()))
+            }
+        }
+    }
+
     private class Device(
         driver: JdbcSqliteDriver,
         private val binding: SyncAccountBinding,
@@ -824,10 +850,14 @@ class ReadingSettingSyncIntegrationTest {
         fun backup(key: String, injectFailure: ((String) -> Unit)? = null) = backup(
             YamiboBackupFile(appVersionCode = 1, createdAt = 1L, settings = listOf(
                 BackupSetting(key, BackupSettingType.String, ReadingMode.SINGLE_RTL.name),
-            )), injectFailure,
+            )), injectFailure = injectFailure,
         )
 
-        fun backup(file: YamiboBackupFile, injectFailure: ((String) -> Unit)? = null): BackupRepositoryImpl {
+        fun backup(
+            file: YamiboBackupFile,
+            settingsRegistries: List<SettingsRegistry> = emptyList(),
+            injectFailure: ((String) -> Unit)? = null,
+        ): BackupRepositoryImpl {
             val fixture = object : BackupStorageProvider {
                 override suspend fun readBackupFile(sourceUri: String) =
                     Result.success(Json.encodeToString(YamiboBackupFile.serializer(), file).encodeToByteArray())
@@ -840,7 +870,7 @@ class ReadingSettingSyncIntegrationTest {
                 override suspend fun deleteBackupFile(fileInfo: BackupRepository.BackupFileInfo): Result<Unit> =
                     error("Read-only fixture")
             }
-            return BackupRepositoryImpl(db, settings, emptyList(), fixture, 1, injectFailure)
+            return BackupRepositoryImpl(db, settings, settingsRegistries, fixture, 1, injectFailure)
         }
 
         suspend fun syncOnce() = engine.synchronize(binding, FormHash("test-form-hash"))

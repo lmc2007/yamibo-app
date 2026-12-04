@@ -1389,13 +1389,17 @@ class BackupRepositoryImpl(
     }
 
     private fun settingToBackup(setting: SettingItem<*>): BackupSetting? {
+        // Preserve a persisted enum name even when this client displays its fallback.
+        if (setting is EnumSetting<*>) {
+            val name = settingsStore.getString(setting.storageKey, setting.default.name)
+            return BackupSetting(setting.storageKey, BackupSettingType.Enum, name)
+        }
         val value = setting.loadFromStore()
         return when (setting) {
             is IntSetting -> BackupSetting(setting.storageKey, BackupSettingType.Int, value.toString())
             is FloatSetting -> BackupSetting(setting.storageKey, BackupSettingType.Float, value.toString())
             is BoolSetting -> BackupSetting(setting.storageKey, BackupSettingType.Bool, value.toString())
             is StringSetting -> BackupSetting(setting.storageKey, BackupSettingType.String, value.toString())
-            is EnumSetting<*> -> BackupSetting(setting.storageKey, BackupSettingType.Enum, value.toString())
             else -> null
         }
     }

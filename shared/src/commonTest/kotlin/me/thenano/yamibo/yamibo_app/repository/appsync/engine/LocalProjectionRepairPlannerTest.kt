@@ -85,6 +85,17 @@ class LocalProjectionRepairPlannerTest {
         assertFalse(planner.isRepresented(listOf(live, deleted), cloud))
     }
 
+    @Test
+    fun boundAuditTreatsEnumAndStringEncodingsOfTheSameSettingAsEqual() {
+        val value = draft("appsettings.thememode", "DARK")
+        val enum = value.copy(fields = value.fields + ("type" to "enum"))
+
+        assertTrue(planner.isRepresented(listOf(enum), reduce(listOf(value))))
+        assertEquals(emptyList(), planner.plan(listOf(enum), reduce(listOf(value))))
+        assertTrue(planner.isRepresented(listOf(value), reduce(listOf(enum))))
+        assertEquals(listOf(enum), planner.plan(listOf(enum), reduce(listOf(draft("appsettings.thememode", "LIGHT")))))
+    }
+
     private fun draft(
         key: String,
         value: String = "local",
