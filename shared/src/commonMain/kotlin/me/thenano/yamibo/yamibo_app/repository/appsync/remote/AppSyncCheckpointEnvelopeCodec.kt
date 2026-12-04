@@ -159,8 +159,7 @@ internal class AppSyncCheckpointEnvelopeCodec(
         } catch (error: Throwable) {
             return invalid("Checkpoint payload is invalid: ${error.message}", true)
         }
-        val canonical = json.encodeToString(AppSyncCheckpointPayload.serializer(), payload)
-        if (stableAppSyncFingerprint(canonical) != fingerprint) {
+        if (stableAppSyncFingerprint(payloadText) != fingerprint) {
             return invalid("Checkpoint fingerprint does not match payload", true)
         }
         validatePayload(payload)?.let { return invalid(it, true) }

@@ -159,7 +159,7 @@ internal class AppSyncJournalEnvelopeCodec(
         } catch (error: Throwable) {
             return invalid("Journal payload is invalid: ${error.message ?: error::class.simpleName}", true)
         }
-        if (stableAppSyncFingerprint(json.encodeToString(AppSyncJournalPayload.serializer(), payload)) != fingerprint) {
+        if (stableAppSyncFingerprint(payloadJson) != fingerprint) {
             return invalid("Journal fingerprint does not match payload", true)
         }
         validatePayload(payload)?.let { return invalid(it, true) }
