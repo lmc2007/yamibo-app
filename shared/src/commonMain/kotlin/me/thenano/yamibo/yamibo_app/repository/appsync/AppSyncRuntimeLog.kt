@@ -9,6 +9,7 @@ enum class AppSyncRuntimeLogKind {
     Progress,
     Completed,
     RetryScheduled,
+    AlreadyRunning,
     AuthenticationRequired,
     ProviderPaused,
     Quarantined,
@@ -38,6 +39,8 @@ internal class AppSyncRuntimeLog(
 
     private fun AppSyncServiceStatus.toRuntimeLogEntry(atEpochMillis: Long): AppSyncRuntimeLogEntry? {
         val kind = when {
+            presentationMessage is AppSyncStatusMessage.SyncAlreadyRunning ->
+                AppSyncRuntimeLogKind.AlreadyRunning
             phase == AppSyncServicePhase.RecoveryNeedsAttention -> AppSyncRuntimeLogKind.RecoveryNeedsAttention
             phase == AppSyncServicePhase.Quarantined -> AppSyncRuntimeLogKind.Quarantined
             phase == AppSyncServicePhase.PausedProvider -> AppSyncRuntimeLogKind.ProviderPaused

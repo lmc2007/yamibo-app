@@ -69,6 +69,21 @@ class AppSyncRuntimeLogTest {
     }
 
     @Test
+    fun alreadyRunningStatusIsNotReportedAsAProviderRetry() {
+        val log = AppSyncRuntimeLog { 123L }
+        val active = status(AppSyncServicePhase.Active)
+        val alreadyRunning = status(
+            AppSyncServicePhase.RetryPending,
+            AppSyncStatusMessage.SyncAlreadyRunning,
+            pending = 81,
+        )
+
+        log.recordTransition(active, alreadyRunning)
+
+        assertEquals(AppSyncRuntimeLogKind.AlreadyRunning, log.entries.value.single().kind)
+    }
+
+    @Test
     fun unrelatedAndDuplicateStatusUpdatesDoNotCreateLogEntries() {
         val log = AppSyncRuntimeLog { 1L }
         val active = status(AppSyncServicePhase.Active)
