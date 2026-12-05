@@ -48,11 +48,10 @@ internal fun BackupSettingsScreen() {
     val cloudRepository = LocalPanCloudBackupRepository.current
     val cloudAccount = LocalPanCloudAccountRepository.current
     val scheduler = LocalBackupScheduler.current
+    val supportsPeriodicBackup = scheduler.supportsPeriodicBackup
     val appSettingsRepository = LocalAppSettingsRepository.current
     val feedbackController = me.thenano.yamibo.yamibo_app.LocalAppFeedbackController.current
     val coroutineScope = rememberCoroutineScope()
-    val backupInterval = appSettingsRepository.backupInterval.state()
-    val maxAutoFiles = appSettingsRepository.backupMaxAutoFiles.state()
 
     var folderLabel by remember { mutableStateOf<String?>(null) }
     var storageBytes by remember { mutableLongStateOf(0L) }
@@ -181,6 +180,7 @@ internal fun BackupSettingsScreen() {
                 storageBytes = cloudStorageBytes,
                 backupCount = cloudBackupFiles.size,
                 backupToCloud = backupToCloud,
+                supportsPeriodicBackup = supportsPeriodicBackup,
                 onToggleBackupToCloud = { enabled ->
                     backupToCloud = enabled
                     appSettingsRepository.backupToCloudEnabled.setValue(enabled)
@@ -195,15 +195,17 @@ internal fun BackupSettingsScreen() {
                 },
             )
 
-            BackupSettingCard(
-                interval = backupInterval,
-                onIntervalChange = { interval ->
-                    appSettingsRepository.backupInterval.setValue(interval)
-                    coroutineScope.launch { scheduler.schedule(interval) }
-                },
-                maxAutoFiles = maxAutoFiles,
-                onMaxAutoFilesChange = { appSettingsRepository.backupMaxAutoFiles.setValue(it) },
-            )
+            if (supportsPeriodicBackup) {
+                BackupSettingCard(
+                    interval = appSettingsRepository.backupInterval.state(),
+                    onIntervalChange = { interval ->
+                        appSettingsRepository.backupInterval.setValue(interval)
+                        coroutineScope.launch { scheduler.schedule(interval) }
+                    },
+                    maxAutoFiles = appSettingsRepository.backupMaxAutoFiles.state(),
+                    onMaxAutoFilesChange = { appSettingsRepository.backupMaxAutoFiles.setValue(it) },
+                )
+            }
 
             BackupActionCard(
                 working = working,
@@ -347,6 +349,7 @@ private fun CloudBackupCard(
     storageBytes: Long,
     backupCount: Int,
     backupToCloud: Boolean,
+    supportsPeriodicBackup: Boolean,
     onToggleBackupToCloud: (Boolean) -> Unit,
     onLogin: () -> Unit,
     onLogout: () -> Unit,
@@ -372,7 +375,7 @@ private fun CloudBackupCard(
             Spacer(Modifier.height(12.dp))
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    text = i18n("備份到網盤"),
+                    text = if (supportsPeriodicBackup) i18n("備份到網盤") else i18n("手動備份時上傳到網盤"),
                     fontSize = 14.sp,
                     color = colors.textDark,
                     modifier = Modifier.weight(1f),
@@ -381,22 +384,29 @@ private fun CloudBackupCard(
                     checked = backupToCloud,
                     onCheckedChange = onToggleBackupToCloud,
                     colors = SwitchDefaults.colors(
-                        checkedThumbColor = colors.brownDeep,
+                        checkedThumbColor = colors.textOnPrimary,
                         checkedTrackColor = colors.brownPrimary,
+                        uncheckedThumbColor = colors.textOnSurface,
+                        uncheckedTrackColor = colors.creamSurface,
+                        uncheckedBorderColor = colors.textOnSurface.copy(alpha = 0.6f),
                     ),
                 )
             }
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = i18n("備份檔案將上傳至網盤的 yamibo 資料夾"),
-                    fontSize = 12.sp,
-                    color = colors.textDark.copy(alpha = 0.55f),
-                    modifier = Modifier.weight(1f),
-                )
+                if (supportsPeriodicBackup || backupToCloud) {
+                    Text(
+                        text = i18n("備份檔案將上傳至網盤的 yamibo 資料夾"),
+                        fontSize = 12.sp,
+                        color = colors.textDark.copy(alpha = 0.55f),
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
                 SmallBackupButton(text = i18n("登出"), onClick = onLogout)
             }
-            if (backupToCloud) {
+            if (supportsPeriodicBackup && backupToCloud) {
                 Spacer(Modifier.height(8.dp))
                 Text(
                     text = i18n("開啟後，定期備份只上傳網盤，不再另外存到本機"),
@@ -645,10 +655,11 @@ internal fun BackupCard(content: @Composable ColumnScope.() -> Unit) {
 
 @Composable
 internal fun SmallBackupButton(text: String, onClick: () -> Unit) {
+    val colors = YamiboTheme.colors
     Text(
         text = text,
         fontSize = 13.sp,
-        color = YamiboTheme.colors.brownDeep,
+        color = colors.textOnSurface,
         fontWeight = FontWeight.SemiBold,
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
@@ -657,7 +668,7 @@ internal fun SmallBackupButton(text: String, onClick: () -> Unit) {
                 indication = null,
                 onClick = onClick,
             )
-            .background(YamiboTheme.colors.brownLight.copy(alpha = 0.26f))
+            .background(colors.brownLight.copy(alpha = 0.26f))
             .padding(horizontal = 12.dp, vertical = 8.dp),
     )
 }
@@ -692,7 +703,11 @@ private fun BackupActionButton(
     ) {
         Text(
             text = text,
-            color = if (primary && enabled) Color.White else colors.brownDeep,
+            color = when {
+                !enabled -> colors.textOnSurface.copy(alpha = 0.5f)
+                primary -> colors.textOnDeepHigh
+                else -> colors.textOnBackground
+            },
             fontSize = 14.sp,
             fontWeight = FontWeight.SemiBold,
         )
@@ -700,11 +715,22 @@ private fun BackupActionButton(
 }
 
 @Composable
-private fun backupTextFieldColors() = OutlinedTextFieldDefaults.colors(
-    focusedBorderColor = YamiboTheme.colors.brownDeep,
-    unfocusedBorderColor = YamiboTheme.colors.brownPrimary.copy(alpha = 0.35f),
-    focusedLabelColor = YamiboTheme.colors.brownDeep,
-    cursorColor = YamiboTheme.colors.brownDeep,
-    focusedContainerColor = Color.Transparent,
-    unfocusedContainerColor = Color.Transparent,
-)
+private fun backupTextFieldColors(): TextFieldColors {
+    val text = YamiboTheme.colors.textOnBackground
+    val disabled = text.copy(alpha = 0.5f)
+    return OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = text,
+        unfocusedBorderColor = text.copy(alpha = 0.65f),
+        disabledBorderColor = disabled,
+        focusedLabelColor = text,
+        unfocusedLabelColor = text,
+        disabledLabelColor = disabled,
+        focusedTextColor = text,
+        unfocusedTextColor = text,
+        disabledTextColor = disabled,
+        cursorColor = text,
+        focusedContainerColor = Color.Transparent,
+        unfocusedContainerColor = Color.Transparent,
+        disabledContainerColor = Color.Transparent,
+    )
+}

@@ -3,6 +3,8 @@ package me.thenano.yamibo.yamibo_app.profile.settings.backup
 import me.thenano.yamibo.yamibo_app.repository.settings.BackupInterval
 
 class IOSBackupScheduler : BackupScheduler {
+    override val supportsPeriodicBackup: Boolean = false
+
     override suspend fun schedule(interval: BackupInterval) {
         // TODO: Wire BGTaskScheduler when the iOS background policy is finalized.
     }

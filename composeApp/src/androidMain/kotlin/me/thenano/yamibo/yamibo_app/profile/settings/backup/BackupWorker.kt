@@ -6,10 +6,12 @@ import android.os.Build
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
+import kotlinx.coroutines.CancellationException
 import me.thenano.yamibo.yamibo_app.Logger
 import me.thenano.yamibo.yamibo_app.i18n.i18n
 import me.thenano.yamibo.yamibo_app.repository.AndroidBackupStorageProvider
 import me.thenano.yamibo.yamibo_app.repository.BackupRepository
+import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudSessionState
 import me.thenano.yamibo.yamibo_app.repository.settings.AppSettingsRepository
 import me.thenano.yamibo.yamibo_app.store.settings.AndroidSettingsStore
 import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
@@ -26,19 +28,16 @@ class BackupWorker(
             val maxAutoFiles = settings.backupMaxAutoFiles.getValue()
             val cloudEnabled = settings.backupToCloudEnabled.getValue()
 
-            var cloudComponents: PanCloudBackupComponents? = null
-            var cloudLoggedIn = false
-            if (cloudEnabled) {
-                val components = AndroidPanCloudBackupSupport.createComponents(applicationContext)
-                cloudComponents = components
-                cloudLoggedIn = components.accountRepository.restoreSession()
-                    .fold(
-                        onSuccess = { components.accountRepository.status.loggedIn },
-                        onFailure = { false },
-                    )
+            val cloudComponents = if (cloudEnabled) {
+                AndroidPanCloudBackupSupport.createComponents(applicationContext)
+            } else {
+                null
             }
+            val account = cloudComponents?.accountRepository
+            val restoreFailure = account?.restoreSession()?.exceptionOrNull()
+            val cloudState = account?.status?.state
 
-            val file = when (resolveAutomaticBackupTarget(cloudEnabled, cloudLoggedIn)) {
+            val file = when (resolveAutomaticBackupTarget(cloudEnabled, cloudState, restoreFailure)) {
                 AutomaticBackupTarget.LOCAL -> {
                     // 未選擇資料夾時回退到預設公共下載目錄 Download/Yamibo（API 29+）；兩者皆不可用才失敗
                     if (!AndroidBackupStorageProvider.isDefaultFolderSupported() &&
@@ -57,14 +56,27 @@ class BackupWorker(
                     maxAutoFiles = maxAutoFiles,
                 )
                 AutomaticBackupTarget.CLOUD_UNAVAILABLE -> {
-                    notifications.showFailed(i18n("網盤未登入，無法建立定期備份"))
+                    notifications.showFailed(
+                        if (cloudState == PanCloudSessionState.Expired) {
+                            i18n("登入已失效，請重新登入")
+                        } else {
+                            i18n("網盤未登入，無法建立定期備份")
+                        },
+                    )
                     return Result.failure()
+                }
+                AutomaticBackupTarget.CLOUD_RETRY -> {
+                    Logger.w("BackupWorker", "Could not restore cloud drive session for automatic backup", restoreFailure)
+                    notifications.showFailed(i18n("無法恢復網盤登入，將自動重試"))
+                    return Result.retry()
                 }
             }
 
             settings.backupLastAutoBackupAt.setValue(currentTimeMillis().toString())
             notifications.showCompleted(automaticBackupSummary(file))
             Result.success()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
         } catch (throwable: Throwable) {
             Logger.e("BackupWorker", "Automatic backup failed", throwable)
             notifications.showFailed(throwable.message ?: i18n("建立備份時發生錯誤"))
@@ -93,15 +105,23 @@ internal enum class AutomaticBackupTarget {
     LOCAL,
     CLOUD,
     CLOUD_UNAVAILABLE,
+    CLOUD_RETRY,
 }
 
 internal fun resolveAutomaticBackupTarget(
     backupToCloudEnabled: Boolean,
-    cloudLoggedIn: Boolean,
-): AutomaticBackupTarget = when {
-    backupToCloudEnabled && cloudLoggedIn -> AutomaticBackupTarget.CLOUD
-    backupToCloudEnabled -> AutomaticBackupTarget.CLOUD_UNAVAILABLE
-    else -> AutomaticBackupTarget.LOCAL
+    state: PanCloudSessionState?,
+    failure: Throwable? = null,
+): AutomaticBackupTarget {
+    if (!backupToCloudEnabled) return AutomaticBackupTarget.LOCAL
+    if (failure is CancellationException) throw failure
+    // A rejected refresh alone does not rule out a transient failure during password relogin.
+    return when {
+        state == PanCloudSessionState.LoggedOut || state == PanCloudSessionState.Expired ->
+            AutomaticBackupTarget.CLOUD_UNAVAILABLE
+        state == PanCloudSessionState.Active && failure == null -> AutomaticBackupTarget.CLOUD
+        else -> AutomaticBackupTarget.CLOUD_RETRY
+    }
 }
 
 internal fun automaticBackupSummary(file: BackupRepository.BackupFileInfo): String =

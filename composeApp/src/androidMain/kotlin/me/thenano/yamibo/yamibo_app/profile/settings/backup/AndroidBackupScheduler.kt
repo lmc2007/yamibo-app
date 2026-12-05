@@ -12,6 +12,8 @@ import me.thenano.yamibo.yamibo_app.repository.settings.BackupInterval
 import kotlin.time.toJavaDuration
 
 class AndroidBackupScheduler(context: Context) : BackupScheduler {
+    override val supportsPeriodicBackup: Boolean = true
+
     private val workManager = WorkManager.getInstance(context.applicationContext)
 
     override suspend fun schedule(interval: BackupInterval) {

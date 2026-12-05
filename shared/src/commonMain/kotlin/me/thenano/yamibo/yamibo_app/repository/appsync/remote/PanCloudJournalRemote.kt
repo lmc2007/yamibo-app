@@ -2,6 +2,8 @@ package me.thenano.yamibo.yamibo_app.repository.appsync.remote
 
 import io.github.littlesurvival.dto.value.FormHash
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import me.thenano.yamibo.yamibo_app.repository.appsync.domain.stableAppSyncFingerprint
 import me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncLegacyRecoveryRemote
 import me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncLegacyRecoveryResult
@@ -26,7 +28,9 @@ import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncAccountBind
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncReplicaKey
 import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudAccountRepository
 import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudApiClient
+import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudFileEntry
 import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
+import kotlin.random.Random
 
 /**
  * 网盘实现 [AppSyncJournalRemote]：把 AppSync 的 Index / Journal / Checkpoint 映射为
@@ -76,7 +80,17 @@ internal class PanCloudJournalRemote(
             ?: return AppSyncJournalLoadResult.RetryableFailure("PanCloud folder is unavailable")
         return try {
             val files = apiClient.listFiles(parentId = parentId)
-            val relevant = files.filter { it.name == INDEX_FILE || isJournalFile(it.name) || isCheckpointFile(it.name) }
+            val names = files.mapTo(hashSetOf()) { it.name }
+            val relevant = files.mapNotNull { file ->
+                when {
+                    file.name == INDEX_FILE || isJournalFile(file.name) || isCheckpointFile(file.name) -> file
+                    file.name.startsWith(PREVIOUS_PREFIX) -> {
+                        val canonical = file.name.removePrefix(PREVIOUS_PREFIX)
+                        file.copy(name = canonical).takeIf { isJournalFile(canonical) && canonical !in names }
+                    }
+                    else -> null
+                }
+            }
             if (relevant.groupBy { it.name }.any { it.value.size > 1 }) {
                 return AppSyncJournalLoadResult.RetryableFailure("Duplicate PanCloud sync files require reconciliation")
             }
@@ -87,16 +101,19 @@ internal class PanCloudJournalRemote(
                 when {
                     file.name == INDEX_FILE -> {
                         val cached = indexCache
-                        if (!forceDiscovery && cached != null && file.updatedAt != null && cached.updatedAt == file.updatedAt && cached.fileId == file.id) {
-                            indexedReplicaKeys = cached.payload.journals.map { it.replicaKey }.toSet()
+                        val payload = if (!forceDiscovery && cached != null && file.updatedAt != null && cached.updatedAt == file.updatedAt && cached.fileId == file.id) {
+                            cached.payload
                         } else {
                             val result = indexCodec.validate(apiClient.downloadFile(file.id).decodeToString())
                             if (result !is AppSyncIndexValidation.Valid) {
                                 indexCache = null
                                 return AppSyncJournalLoadResult.RetryableFailure("PanCloud index could not be validated")
                             }
-                            indexedReplicaKeys = result.envelope.payload.journals.map { it.replicaKey }.toSet()
                             indexCache = CachedIndex(file.updatedAt, result.envelope.payload, file.id)
+                            result.envelope.payload
+                        }
+                        if (payload.accountBinding == accountBinding) {
+                            indexedReplicaKeys = payload.journals.map { it.replicaKey }.toSet()
                         }
                     }
                     isJournalFile(file.name) -> {
@@ -113,10 +130,10 @@ internal class PanCloudJournalRemote(
                             LoadedAppSyncJournal(file.id, result.envelope.fingerprint, result.envelope.payload)
                                 .also { journalCache[file.name] = CachedJournal(file.updatedAt, it) }
                         }
-                        if (loaded.payload.accountBinding != accountBinding || journalFileName(loaded.payload) != file.name) {
+                        if (journalFileName(loaded.payload) != file.name) {
                             return AppSyncJournalLoadResult.RetryableFailure("PanCloud journal identity does not match")
                         }
-                        journals += loaded
+                        if (loaded.payload.accountBinding == accountBinding) journals += loaded
                     }
                     else -> {
                         val cached = checkpointCache[file.name]
@@ -132,10 +149,7 @@ internal class PanCloudJournalRemote(
                             LoadedAppSyncCheckpoint(file.id, result.envelope)
                                 .also { checkpointCache[file.name] = CachedCheckpoint(file.updatedAt, it) }
                         }
-                        if (loaded.envelope.payload.accountBinding != accountBinding) {
-                            return AppSyncJournalLoadResult.RetryableFailure("PanCloud checkpoint identity does not match")
-                        }
-                        checkpoints += loaded
+                        if (loaded.envelope.payload.accountBinding == accountBinding) checkpoints += loaded
                     }
                 }
             }
@@ -264,63 +278,62 @@ internal class PanCloudJournalRemote(
         payload: AppSyncJournalPayload,
         expectedFingerprint: String?,
         formHash: FormHash,
-    ): AppSyncJournalPublishResult {
+    ): AppSyncJournalPublishResult = publicationLock.withLock {
         val parentId = folderId()
-            ?: return AppSyncJournalPublishResult.TerminalFailure("網盤資料夾尚未綁定")
+            ?: return AppSyncJournalPublishResult.Unknown("網盤資料夾尚未綁定")
         val fileName = journalFileName(payload)
-
-        val existing = try {
-            apiClient.listFiles(parentId = parentId).firstOrNull { it.name == fileName }
-        } catch (error: Throwable) {
-            return AppSyncJournalPublishResult.Unknown(
-                "網盤 list 失敗：${error.message ?: error::class.simpleName}",
-            )
-        }
-        if (existing != null) {
-            val existingText = downloadText(existing.id)
-            if (existingText == null) {
-                return AppSyncJournalPublishResult.Unknown("網盤下載既有 journal 失敗，未覆蓋")
+        val encoded = journalCodec.encode(payload)
+        val expected = (journalCodec.validate(encoded) as AppSyncJournalValidation.Valid).envelope.fingerprint
+        val previousName = PREVIOUS_PREFIX + fileName
+        var previousId: String? = null
+        return try {
+            val files = apiClient.listFiles(parentId = parentId)
+            val canonical = files.uniqueNamed(fileName)
+            val backup = files.uniqueNamed(previousName)
+            val existing = canonical ?: backup
+            val actual = existing?.let { readJournal(it.id) }
+            if (actual != null && !sameJournalOwner(actual.payload, payload)) {
+                return AppSyncJournalPublishResult.Conflict("Journal belongs to another account or installation")
             }
-            when (val validation = journalCodec.validate(existingText)) {
-                is AppSyncJournalValidation.Valid -> {
-                    if (validation.envelope.payload.writerNonce != payload.writerNonce) {
-                        return AppSyncJournalPublishResult.Conflict(
-                            "Journal writer nonce belongs to another installation",
-                        )
-                    }
-                    if (expectedFingerprint != null &&
-                        validation.envelope.fingerprint != expectedFingerprint
-                    ) {
-                        return AppSyncJournalPublishResult.Conflict(
-                            "Journal changed after the caller's verified load",
-                        )
+            if (canonical != null && actual?.fingerprint == expected) {
+                if (backup != null) removeVerifiedPrevious(backup, payload)
+                cleanupSupersededJournalStages(files, fileName, payload)
+                return AppSyncJournalPublishResult.Verified(requireNotNull(actual))
+            }
+            if (expectedFingerprint != null && actual?.fingerprint != expectedFingerprint) {
+                return AppSyncJournalPublishResult.Conflict("Journal changed after the caller's verified load")
+            }
+
+            val staged = stageFile(parentId, fileName, expected, encoded, files)
+            val fresh = apiClient.listFiles(parentId = parentId)
+            if (fresh.uniqueNamed(fileName)?.id != canonical?.id || fresh.uniqueNamed(previousName)?.id != backup?.id) {
+                return AppSyncJournalPublishResult.Conflict("Journal changed before promotion")
+            }
+            // Renames keep the old file addressable throughout promotion, including after a crash.
+            previousId = existing?.id
+            if (canonical != null) {
+                if (backup != null) removeVerifiedPrevious(backup, payload)
+                apiClient.renameFile(canonical.id, previousName)
+            }
+            apiClient.renameFile(staged, fileName)
+            requirePublishedFile(parentId, fileName, staged)
+            val reloaded = readJournal(staged)
+            check(reloaded.fingerprint == expected) { "Published journal readback did not match" }
+            journalCache.remove(fileName)
+            previousId?.let { bestEffort { apiClient.deleteFile(it) } }
+            cleanupSupersededJournalStages(files.filterNot { it.id == staged }, fileName, payload)
+            AppSyncJournalPublishResult.Verified(reloaded)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            previousId?.let { id ->
+                bestEffort {
+                    val files = apiClient.listFiles(parentId = parentId)
+                    if (files.uniqueNamed(fileName) == null && files.uniqueNamed(previousName)?.id == id) {
+                        apiClient.renameFile(id, fileName)
                     }
                 }
-                is AppSyncJournalValidation.Invalid ->
-                    return AppSyncJournalPublishResult.TerminalFailure(
-                        "既有 journal 檔案損壞，拒絕覆蓋：${validation.reason}",
-                    )
             }
-        }
-
-        val encoded = journalCodec.encode(payload)
-        val envelope = (journalCodec.validate(encoded) as AppSyncJournalValidation.Valid).envelope
-        return try {
-            if (existing != null) apiClient.deleteFile(existing.id)
-            val uploaded = apiClient.uploadFile(
-                bytes = encoded.encodeToByteArray(),
-                name = fileName,
-                mimeType = MIME_TYPE,
-                parentId = parentId,
-            )
-            val journal = LoadedAppSyncJournal(
-                remoteId = uploaded.fileId,
-                fingerprint = envelope.fingerprint,
-                payload = payload,
-            )
-            journalCache[fileName] = CachedJournal(nowMillis(), journal)
-            AppSyncJournalPublishResult.Verified(journal)
-        } catch (error: Throwable) {
             AppSyncJournalPublishResult.Unknown(
                 "網盤上傳 journal 失敗：${error.message ?: error::class.simpleName}",
             )
@@ -331,26 +344,114 @@ internal class PanCloudJournalRemote(
     override suspend fun publishCheckpoint(
         payload: AppSyncCheckpointPayload,
         formHash: FormHash,
-    ): AppSyncCheckpointPublishResult {
+    ): AppSyncCheckpointPublishResult = publicationLock.withLock {
         val parentId = folderId()
-            ?: return AppSyncCheckpointPublishResult.TerminalFailure("網盤資料夾尚未綁定")
-        val fileName = checkpointFileName(payload.checkpointId)
+            ?: return AppSyncCheckpointPublishResult.Unknown("網盤資料夾尚未綁定")
         val encoded = checkpointCodec.encode(payload)
-        val envelope = (checkpointCodec.validate(encoded) as AppSyncCheckpointValidation.Valid).envelope
+        val expected = (checkpointCodec.validate(encoded) as AppSyncCheckpointValidation.Valid).envelope.fingerprint
         return try {
-            val uploaded = apiClient.uploadFile(
-                bytes = encoded.encodeToByteArray(),
-                name = fileName,
-                mimeType = MIME_TYPE,
-                parentId = parentId,
-            )
-            val loaded = LoadedAppSyncCheckpoint(uploaded.fileId, envelope)
-            checkpointCache[fileName] = CachedCheckpoint(nowMillis(), loaded)
+            val files = apiClient.listFiles(parentId = parentId)
+            val legacyName = checkpointFileName(payload.checkpointId)
+            val scope = "${stableAppSyncFingerprint(payload.accountBinding.value)}-${sanitize(payload.checkpointId)}"
+            val prefix = "$CHECKPOINT_PREFIX$scope-"
+            val existing = files.asSequence()
+                .filter { it.name == legacyName || (it.name.startsWith(prefix) && isCheckpointFile(it.name)) }
+                .sortedBy { it.id }
+                .toList()
+            for (file in existing) {
+                val checkpoint = readCheckpoint(file.id)
+                if (checkpoint.envelope.fingerprint == expected) return AppSyncCheckpointPublishResult.Verified(checkpoint)
+            }
+            // Independent devices may publish the same logical checkpoint. Never contend for, or
+            // replace, a shared destination filename: use the uploaded file's own identity.
+            val stagingName = "$STAGE_PREFIX$prefix$expected-${Random.nextLong().toULong().toString(16)}$FILE_SUFFIX"
+            val bytes = encoded.encodeToByteArray()
+            val staged = apiClient.uploadFile(bytes, stagingName, MIME_TYPE, parentId).fileId
+            check(apiClient.downloadFile(staged).contentEquals(bytes)) { "Staged checkpoint readback did not match" }
+            val fileName = "$prefix${sanitize(staged)}$FILE_SUFFIX"
+            apiClient.renameFile(staged, fileName)
+            requirePublishedFile(parentId, fileName, staged)
+            val loaded = readCheckpoint(staged)
+            check(loaded.envelope.fingerprint == expected) { "Published checkpoint readback did not match" }
             AppSyncCheckpointPublishResult.Verified(loaded)
+        } catch (error: CancellationException) {
+            throw error
         } catch (error: Throwable) {
             AppSyncCheckpointPublishResult.Unknown(
                 "網盤上傳 checkpoint 失敗：${error.message ?: error::class.simpleName}",
             )
+        }
+    }
+
+    private fun sameJournalOwner(current: AppSyncJournalPayload, expected: AppSyncJournalPayload): Boolean =
+        current.accountBinding == expected.accountBinding && current.writerNonce == expected.writerNonce &&
+            current.deviceId == expected.deviceId && current.deviceEpoch == expected.deviceEpoch
+
+    private suspend fun removeVerifiedPrevious(file: PanCloudFileEntry, owner: AppSyncJournalPayload) {
+        check(sameJournalOwner(readJournal(file.id).payload, owner)) { "Previous journal has a different owner" }
+        apiClient.deleteFile(file.id)
+    }
+
+    private suspend fun cleanupSupersededJournalStages(
+        files: List<PanCloudFileEntry>,
+        fileName: String,
+        owner: AppSyncJournalPayload,
+    ) {
+        for (file in files.filter { it.name.startsWith(STAGE_PREFIX) && it.name.endsWith("-$fileName") }) {
+            bestEffort {
+                if (sameJournalOwner(readJournal(file.id).payload, owner)) apiClient.deleteFile(file.id)
+            }
+        }
+    }
+
+    private suspend fun stageFile(
+        parentId: String,
+        fileName: String,
+        fingerprint: String,
+        encoded: String,
+        files: List<PanCloudFileEntry>,
+    ): String {
+        val stageName = "$STAGE_PREFIX$fingerprint-$fileName"
+        val bytes = encoded.encodeToByteArray()
+        val id = files.uniqueNamed(stageName)?.id ?: apiClient.uploadFile(bytes, stageName, MIME_TYPE, parentId).fileId
+        if (!apiClient.downloadFile(id).contentEquals(bytes)) {
+            bestEffort { apiClient.deleteFile(id) }
+            error("Staged file readback did not match")
+        }
+        return id
+    }
+
+    private suspend fun requirePublishedFile(parentId: String, fileName: String, fileId: String) {
+        check(apiClient.listFiles(parentId = parentId).uniqueNamed(fileName)?.id == fileId) {
+            "Published file is not visible under its canonical name"
+        }
+    }
+
+    private suspend fun readJournal(fileId: String): LoadedAppSyncJournal =
+        when (val result = journalCodec.validate(apiClient.downloadFile(fileId).decodeToString())) {
+            is AppSyncJournalValidation.Valid -> LoadedAppSyncJournal(fileId, result.envelope.fingerprint, result.envelope.payload)
+            is AppSyncJournalValidation.Invalid -> error("Journal readback failed: ${result.reason}")
+        }
+
+    private suspend fun readCheckpoint(fileId: String): LoadedAppSyncCheckpoint =
+        when (val result = checkpointCodec.validate(apiClient.downloadFile(fileId).decodeToString())) {
+            is AppSyncCheckpointValidation.Valid -> LoadedAppSyncCheckpoint(fileId, result.envelope)
+            is AppSyncCheckpointValidation.Invalid -> error("Checkpoint readback failed: ${result.reason}")
+        }
+
+    private fun List<PanCloudFileEntry>.uniqueNamed(name: String): PanCloudFileEntry? {
+        val matching = filter { it.name == name }
+        check(matching.size <= 1) { "Duplicate PanCloud sync files require reconciliation" }
+        return matching.singleOrNull()
+    }
+
+    private suspend fun bestEffort(action: suspend () -> Unit) {
+        try {
+            action()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            // A backup already on the server remains usable if cleanup or restoration fails.
         }
     }
 
@@ -368,25 +469,34 @@ internal class PanCloudJournalRemote(
         }
         val parentId = folderId()
             ?: return AppSyncCheckpointRetentionResult.NotNeeded
-        val files = try {
-            apiClient.listFiles(parentId = parentId).filter { isCheckpointFile(it.name) }
+        val checkpoints = try {
+            apiClient.listFiles(parentId = parentId).filter { isCheckpointFile(it.name) }.mapNotNull { file ->
+                val cached = checkpointCache[file.name]?.takeIf {
+                    it.loaded.remoteId == file.id && file.updatedAt != null && it.updatedAt == file.updatedAt
+                }
+                val loaded = cached?.loaded ?: readCheckpoint(file.id).also {
+                    checkpointCache[file.name] = CachedCheckpoint(file.updatedAt, it)
+                }
+                val payload = loaded.envelope.payload
+                if (payload.accountBinding == accountBinding) file to payload.checkpointId else null
+            }
+        } catch (error: CancellationException) {
+            throw error
         } catch (error: Throwable) {
             return AppSyncCheckpointRetentionResult.RetryableFailure(
                 "網盤 list 失敗：${error.message ?: error::class.simpleName}",
             )
         }
-        if (files.size <= maximumCheckpoints && pinnedCheckpointIds.isEmpty()) {
+        val checkpointIds = checkpoints.map { it.second }.distinct()
+        if (checkpointIds.size <= maximumCheckpoints && pinnedCheckpointIds.isEmpty()) {
             return AppSyncCheckpointRetentionResult.NotNeeded
         }
-        val sorted = files.sortedByDescending { it.updatedAt ?: 0L }
-        val pinned = sorted.filter { checkpointIdOf(it.name) in pinnedCheckpointIds }
-        val retained = (
-            pinned + sorted
-                .filterNot { checkpointIdOf(it.name) in pinnedCheckpointIds }
-                .take(maximumCheckpoints)
-            ).distinctBy { it.id }
-        val retainedIds = retained.mapTo(hashSetOf()) { it.id }
-        val toDelete = files.filterNot { it.id in retainedIds }
+        val sortedIds = checkpoints.sortedByDescending { (file, _) -> file.updatedAt ?: 0L }
+            .map { it.second }.distinct()
+        val retainedCheckpointIds = sortedIds.filterTo(linkedSetOf()) { it in pinnedCheckpointIds }
+        retainedCheckpointIds.addAll(sortedIds.filterNot { it in pinnedCheckpointIds }.take(maximumCheckpoints))
+        // Keep all physical copies of retained IDs; a retirement proof can pin a particular fingerprint.
+        val toDelete = checkpoints.filterNot { it.second in retainedCheckpointIds }.map { it.first }
 
         var deleted = 0
         for (file in toDelete) {
@@ -398,10 +508,9 @@ internal class PanCloudJournalRemote(
                 .onFailure { return AppSyncCheckpointRetentionResult.RetryableFailure(it.message ?: "delete failed") }
         }
 
-        val retainedCheckpointIds = retained.mapTo(linkedSetOf()) { checkpointIdOf(it.name) }
-        return if (retained.size > maximumCheckpoints) {
+        return if (retainedCheckpointIds.size > maximumCheckpoints) {
             AppSyncCheckpointRetentionResult.StoragePressure(
-                reason = "退休復原基準已固定；暫時保留 ${retained.size} 個 checkpoint",
+                reason = "退休復原基準已固定；暫時保留 ${retainedCheckpointIds.size} 個 checkpoint",
                 retainedCheckpointIds = retainedCheckpointIds,
                 deletedBlogCount = deleted,
             )
@@ -417,7 +526,7 @@ internal class PanCloudJournalRemote(
         intent: AppSyncJournalRetirementIntent,
         formHash: FormHash,
     ): AppSyncJournalRetirementRemoteResult {
-        val current = readIndex()
+        val current = readIndex()?.takeIf { it.accountBinding == intent.accountBinding }
             ?: return AppSyncJournalRetirementRemoteResult.RetryableFailure(
                 "尚未取得可驗證的同步 index",
             )
@@ -466,13 +575,17 @@ internal class PanCloudJournalRemote(
                 error.message ?: "list failed",
             )
         }
-        val entry = files.firstOrNull { it.name == fileName }
-            ?: return AppSyncJournalRetirementRemoteResult.Verified
-
-        downloadText(entry.id)?.let { text ->
+        val entries = files.filter { it.name == fileName || it.name == PREVIOUS_PREFIX + fileName }
+        if (entries.isEmpty()) return AppSyncJournalRetirementRemoteResult.Verified
+        // Validate every candidate before deleting any. A leftover fallback must not revive a retired journal.
+        for (entry in entries) {
+            val text = downloadText(entry.id) ?: return AppSyncJournalRetirementRemoteResult.RetryableFailure(
+                "Could not verify journal before retirement",
+            )
             when (val result = journalCodec.validate(text)) {
                 is AppSyncJournalValidation.Valid -> {
-                    if (result.envelope.fingerprint != intent.fingerprint ||
+                    if (result.envelope.payload.accountBinding != intent.accountBinding ||
+                        result.envelope.fingerprint != intent.fingerprint ||
                         result.envelope.payload.resolvedPublishedThroughSequence() !=
                         intent.publishedThroughSequence
                     ) {
@@ -488,7 +601,7 @@ internal class PanCloudJournalRemote(
             }
         }
         return try {
-            apiClient.deleteFile(entry.id)
+            entries.sortedBy { it.name == fileName }.forEach { apiClient.deleteFile(it.id) }
             journalCache.remove(fileName)
             AppSyncJournalRetirementRemoteResult.Verified
         } catch (error: Throwable) {
@@ -542,14 +655,14 @@ internal class PanCloudJournalRemote(
     private fun isCheckpointFile(name: String): Boolean =
         name.startsWith(CHECKPOINT_PREFIX) && name.endsWith(FILE_SUFFIX)
 
-    private fun checkpointIdOf(fileName: String): String =
-        fileName.removePrefix(CHECKPOINT_PREFIX).removeSuffix(FILE_SUFFIX)
-
     private fun sanitize(value: String): String =
         value.replace(Regex("[^a-zA-Z0-9._-]"), "_")
 
     private companion object {
+        val publicationLock = Mutex()
         const val PAN_CLOUD_RECOVERY_PREFIX = "pancloud:"
+        const val STAGE_PREFIX = "yamibo-stage-"
+        const val PREVIOUS_PREFIX = "yamibo-previous-"
         const val INDEX_FILE = "index.json"
         const val JOURNAL_PREFIX = "journal-"
         const val CHECKPOINT_PREFIX = "checkpoint-"
