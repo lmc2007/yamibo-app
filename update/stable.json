@@ -1,0 +1,17 @@
+{
+  "channel": "stable",
+  "versionName": "1.0.2",
+  "versionCode": 31,
+  "isReady": true,
+  "releaseNotes": "# stable-1.0.2\n\n其他 :\n- Distinguish already-running sync events\n",
+  "assets": [
+    {
+      "platform": "android",
+      "type": "universal-apk",
+      "url": "https://github.com/lmc2007/yamibo-app/releases/download/31/yamibo-stable-v1.0.2.apk",
+      "sha256": "0d221d0418c6c1bb5648fadc186a2e4e763ef5d0c25a2abc0b133c79c5659809",
+      "size": 20427683
+    }
+  ],
+  "releaseUrl": "https://github.com/lmc2007/yamibo-app/releases/tag/31"
+}
