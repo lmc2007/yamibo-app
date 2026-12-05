@@ -1,0 +1,17 @@
+{
+  "channel": "stable",
+  "versionName": "1.0.1",
+  "versionCode": 30,
+  "isReady": true,
+  "releaseNotes": "# stable-1.0.1\n\n其他 :\n- Add live cloud sync log\n",
+  "assets": [
+    {
+      "platform": "android",
+      "type": "universal-apk",
+      "url": "https://github.com/lmc2007/yamibo-app/releases/download/30/yamibo-stable-v1.0.1.apk",
+      "sha256": "6633e90d4fa43fce8fdb0efc2c9a4248257eac66ffb854e2f8a84dca92843e4b",
+      "size": 20427683
+    }
+  ],
+  "releaseUrl": "https://github.com/lmc2007/yamibo-app/releases/tag/30"
+}
