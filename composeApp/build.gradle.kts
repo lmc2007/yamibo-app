@@ -11,8 +11,8 @@ plugins {
     id("local.i18n-auto-merge")
 }
 
-val yamiboAppVersionCode = 28
-val yamiboAppVersionName = "0.1.3"
+val yamiboAppVersionCode = 29
+val yamiboAppVersionName = "1.0.0"
 val yamiboAppApplicationId = "muleng.yamibo.yamibo_app"
 val localProperties = Properties().apply {
     val file = rootProject.layout.projectDirectory.file("local.properties").asFile
