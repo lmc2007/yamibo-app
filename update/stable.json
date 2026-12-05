@@ -1,8 +1,8 @@
 {
   "channel": "stable",
-  "versionName": "1.0.1",
-  "versionCode": 30,
+  "versionName": "1.0.2",
+  "versionCode": 31,
   "isReady": false,
-  "releaseNotes": "Add live cloud sync log",
+  "releaseNotes": "Distinguish already-running sync events",
   "assets": []
 }
