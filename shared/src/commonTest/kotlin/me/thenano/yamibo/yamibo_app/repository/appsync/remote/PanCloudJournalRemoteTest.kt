@@ -11,7 +11,12 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncJournalRemote
+import me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncCheckpointPublishResult
+import me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncCheckpointRetentionResult
 import me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncJournalLoadResult
 import me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncJournalPublishResult
 import me.thenano.yamibo.yamibo_app.repository.appsync.engine.LoadedAppSyncJournal
@@ -27,6 +32,7 @@ import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKi
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationOrigin
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncSequence
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncWriterNonce
+import me.thenano.yamibo.yamibo_app.repository.backup.YamiboBackupFile
 import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudAccountRepository
 import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudApiClient
 import me.thenano.yamibo.yamibo_app.repository.settings.AppSettingsRepository
@@ -85,6 +91,11 @@ class PanCloudJournalRemoteTest {
         val files = mutableListOf<FileEntry>()
         var downloadCount = 0
         val deletedFiles = mutableListOf<String>()
+        var rejectUpload = false
+        var acceptWithoutStoring = false
+        var rejectJournalPromotion = false
+        var rejectPreviousRestoration = false
+        var loseNextStageUploadReceipt = false
         private var uploadCount = 0
 
         val engine = MockEngine { request ->
@@ -96,6 +107,7 @@ class PanCloudJournalRemoteTest {
                     respond("""{"success":true,"data":[$items]}""", HttpStatusCode.OK, jsonHeaders)
                 }
                 request.url.encodedPath == "/api/files/upload" && request.method == HttpMethod.Post -> {
+                    if (rejectUpload) return@MockEngine respond("""{"success":false,"error":"offline"}""", HttpStatusCode.ServiceUnavailable, jsonHeaders)
                     val contentType = requireNotNull(request.body.contentType)
                     assertEquals(ContentType.MultiPart.FormData, contentType.withoutParameters())
                     val boundary = requireNotNull(contentType.parameter("boundary"))
@@ -107,9 +119,28 @@ class PanCloudJournalRemoteTest {
                     assertEquals("folder-1", parent.substringAfter("\r\n\r\n").removeSuffix("\r\n"))
                     check(files.none { it.name == name }) { "Existing file must be deleted before replacement" }
                     val id = "upload-${++uploadCount}"
-                    files += FileEntry(id, name, uploadCount.toLong(), content)
+                    if (!acceptWithoutStoring) files += FileEntry(id, name, uploadCount.toLong(), content)
+                    if (loseNextStageUploadReceipt && name.startsWith("yamibo-stage-")) {
+                        loseNextStageUploadReceipt = false
+                        return@MockEngine respond("""{"success":false}""", HttpStatusCode.ServiceUnavailable, jsonHeaders)
+                    }
                     respond("""{"success":true,"data":{"file_id":"$id","name":"$name","size":${content.length}}}""",
                         HttpStatusCode.OK, jsonHeaders)
+                }
+                request.url.encodedPath.endsWith("/rename") && request.method == HttpMethod.Put -> {
+                    val id = request.url.encodedPath.removePrefix("/api/files/").removeSuffix("/rename")
+                    val name = Json.parseToJsonElement(request.body.toByteArray().decodeToString())
+                        .jsonObject.getValue("name").jsonPrimitive.content
+                    if (rejectJournalPromotion && name.startsWith("journal-")) {
+                        return@MockEngine respond("""{"success":false,"error":"offline"}""", HttpStatusCode.ServiceUnavailable, jsonHeaders)
+                    }
+                    check(files.none { it.name == name && it.id != id }) { "Name already exists: $name" }
+                    val at = files.indexOfFirst { it.id == id }
+                    if (rejectPreviousRestoration && files[at].name.startsWith("yamibo-previous-")) {
+                        return@MockEngine respond("""{"success":false}""", HttpStatusCode.ServiceUnavailable, jsonHeaders)
+                    }
+                    files[at] = files[at].copy(name = name)
+                    respond("""{"success":true}""", HttpStatusCode.OK, jsonHeaders)
                 }
                 request.url.encodedPath.startsWith("/api/files/") && request.method == HttpMethod.Delete -> {
                     val id = request.url.encodedPath.removePrefix("/api/files/")
@@ -123,8 +154,9 @@ class PanCloudJournalRemoteTest {
                         .removePrefix("/api/files/")
                         .removeSuffix("/download")
                     downloadCount++
-                    val file = files.single { it.id == id }
-                    respond(file.content.encodeToByteArray(), HttpStatusCode.OK)
+                    val file = files.singleOrNull { it.id == id }
+                    if (file == null) respond("not found", HttpStatusCode.NotFound)
+                    else respond(file.content.encodeToByteArray(), HttpStatusCode.OK)
                 }
                 else -> respond("""{"success":false,"error":"not found"}""", HttpStatusCode.NotFound, jsonHeaders)
             }
@@ -140,6 +172,132 @@ class PanCloudJournalRemoteTest {
             appSettings.panCloudFolderId.setValue("folder-1")
         }
     }
+
+    @Test
+    fun failedReplacementUploadKeepsTheVerifiedJournalVisible() = runBlocking {
+        val h = Harness()
+        val payload = emptyJournalPayload()
+        val formHash = FormHash("test")
+        val first = assertIs<AppSyncJournalPublishResult.Verified>(h.remote.publishOwnJournal(payload, null, formHash))
+        h.rejectUpload = true
+        assertIs<AppSyncJournalPublishResult.Unknown>(h.remote.publishOwnJournal(payload.copy(heartbeatAtEpochMillis = 20), first.journal.fingerprint, formHash))
+        val reader = PanCloudJournalRemote(h.apiClient, h.accountRepository)
+        val reloaded = assertIs<AppSyncJournalLoadResult.Success>(reader.loadJournals(accountBinding, true))
+        assertEquals(listOf(first.journal.remoteId), reloaded.journals.map { it.remoteId })
+    }
+
+    @Test
+    fun publishDoesNotTrustAReceiptWithoutReadback() = runBlocking {
+        val h = Harness()
+        h.acceptWithoutStoring = true
+        assertIs<AppSyncJournalPublishResult.Unknown>(h.remote.publishOwnJournal(emptyJournalPayload(), null, FormHash("test")))
+        Unit
+    }
+
+    @Test
+    fun interruptedPromotionKeepsOldJournalReadableAndCanResume() = runBlocking {
+        val h = Harness()
+        val formHash = FormHash("test")
+        val original = emptyJournalPayload()
+        val first = assertIs<AppSyncJournalPublishResult.Verified>(h.remote.publishOwnJournal(original, null, formHash)).journal
+        val replacement = original.copy(heartbeatAtEpochMillis = 25)
+        h.rejectJournalPromotion = true
+        h.rejectPreviousRestoration = true
+        assertIs<AppSyncJournalPublishResult.Unknown>(h.remote.publishOwnJournal(replacement, first.fingerprint, formHash))
+        assertEquals("yamibo-previous-journal-device-1_epoch-1.json", h.files.first { it.id == first.remoteId }.name)
+        val reader = PanCloudJournalRemote(h.apiClient, h.accountRepository)
+        val afterFailure = assertIs<AppSyncJournalLoadResult.Success>(reader.loadJournals(accountBinding, true))
+        assertEquals(listOf(first.remoteId), afterFailure.journals.map { it.remoteId })
+        h.rejectJournalPromotion = false
+        assertIs<AppSyncJournalPublishResult.Verified>(reader.publishOwnJournal(replacement, first.fingerprint, formHash))
+        val reloaded = assertIs<AppSyncJournalLoadResult.Success>(reader.loadJournals(accountBinding, true))
+        assertEquals(replacement, reloaded.journals.single().payload)
+        assertEquals(1, h.files.size)
+    }
+
+    @Test
+    fun aFreshHeartbeatDoesNotStrandTheSupersededStage() = runBlocking {
+        val h = Harness()
+        val formHash = FormHash("test")
+        val payload = emptyJournalPayload()
+        val first = assertIs<AppSyncJournalPublishResult.Verified>(h.remote.publishOwnJournal(payload, null, formHash)).journal
+        h.loseNextStageUploadReceipt = true
+        assertIs<AppSyncJournalPublishResult.Unknown>(h.remote.publishOwnJournal(payload.copy(heartbeatAtEpochMillis = 10), first.fingerprint, formHash))
+        val newProcess = PanCloudJournalRemote(h.apiClient, h.accountRepository)
+        val next = assertIs<AppSyncJournalPublishResult.Verified>(newProcess.publishOwnJournal(payload.copy(heartbeatAtEpochMillis = 20), first.fingerprint, formHash))
+        assertEquals(listOf(next.journal.remoteId), h.files.map { it.id })
+    }
+
+    @Test
+    fun discoveryExcludesVerifiedFilesOfAnotherForumAccount() = runBlocking {
+        val h = Harness()
+        val payload = emptyJournalPayload()
+        val formHash = FormHash("test")
+        assertIs<AppSyncJournalPublishResult.Verified>(h.remote.publishOwnJournal(payload, null, formHash))
+        val other = SyncAccountBinding("other")
+        val ownPayload = payload.copy(accountBinding = other, deviceId = SyncDeviceId("device-2"))
+        assertIs<AppSyncJournalPublishResult.Verified>(h.remote.publishOwnJournal(ownPayload, null, formHash))
+        val index = AppSyncIndexPayload(accountBinding, updatedAtEpochMillis = 1, journals = listOf(AppSyncIndexJournalReference("foreign-replica", 1, null)))
+        h.files += FileEntry("index", "index.json", 1, AppSyncIndexEnvelopeCodec().encode(index))
+        val reloaded = assertIs<AppSyncJournalLoadResult.Success>(h.remote.loadJournals(other, true))
+        assertEquals(listOf(ownPayload), reloaded.journals.map { it.payload })
+        assertEquals(emptySet(), reloaded.indexedReplicaKeys)
+    }
+
+    @Test
+    fun checkpointPublishRequiresReadbackAndDoesNotDuplicateSamePublication() = runBlocking {
+        val h = Harness()
+        val hash = FormHash("test")
+        val payload = checkpoint("one", accountBinding)
+        h.acceptWithoutStoring = true
+        assertIs<AppSyncCheckpointPublishResult.Unknown>(h.remote.publishCheckpoint(payload, hash))
+        h.acceptWithoutStoring = false
+        val verified = assertIs<AppSyncCheckpointPublishResult.Verified>(h.remote.publishCheckpoint(payload, hash))
+        assertEquals(verified, h.remote.publishCheckpoint(payload, hash))
+        assertEquals(listOf(verified.checkpoint.remoteId), h.files.map { it.id })
+    }
+
+    @Test
+    fun sharingAFolderDoesNotOverwriteOrPruneAnotherAccountsCheckpoints() = runBlocking {
+        val h = Harness()
+        val hash = FormHash("test")
+        val foreign = SyncAccountBinding("other")
+        val oldForeign = checkpoint("same", foreign)
+        val foreignFile = assertIs<AppSyncCheckpointPublishResult.Verified>(h.remote.publishCheckpoint(oldForeign, hash))
+        assertIs<AppSyncCheckpointPublishResult.Verified>(h.remote.publishCheckpoint(checkpoint("same", accountBinding), hash))
+        assertIs<AppSyncCheckpointPublishResult.Verified>(h.remote.publishCheckpoint(checkpoint("new", accountBinding), hash))
+
+        val retained = assertIs<AppSyncCheckpointRetentionResult.Verified>(
+            h.remote.enforceCheckpointRetention(accountBinding, hash, maximumCheckpoints = 1),
+        )
+        assertEquals(setOf("new"), retained.retainedCheckpointIds)
+        val foreignView = assertIs<AppSyncJournalLoadResult.Success>(h.remote.loadJournals(foreign, true))
+        assertEquals(listOf(foreignFile.checkpoint), foreignView.checkpoints)
+        val ownView = assertIs<AppSyncJournalLoadResult.Success>(h.remote.loadJournals(accountBinding, true))
+        assertEquals(listOf("new"), ownView.checkpoints.map { it.envelope.payload.checkpointId })
+    }
+
+    @Test
+    fun removingForeignLegacyCheckpointDoesNotChangeCurrentAccountsPublication() = runBlocking {
+        val h = Harness()
+        val hash = FormHash("test")
+        val foreign = checkpoint("same", SyncAccountBinding("other"))
+        h.files += FileEntry("legacy", "checkpoint-same.json", 1, AppSyncCheckpointEnvelopeCodec().encode(foreign))
+        val payload = checkpoint("same", accountBinding)
+        val result = assertIs<AppSyncCheckpointPublishResult.Verified>(h.remote.publishCheckpoint(payload, hash))
+        h.files.removeAll { it.id == "legacy" }
+        assertEquals(result, h.remote.publishCheckpoint(payload, hash))
+        assertEquals(listOf(result.checkpoint.remoteId), h.files.map { it.id })
+    }
+
+    private fun checkpoint(id: String, binding: SyncAccountBinding) = AppSyncCheckpointEnvelopeCodec().createPayload(
+        checkpointId = id,
+        accountBinding = binding,
+        coverage = SyncCausalContext(),
+        snapshot = YamiboBackupFile(appVersionCode = 1, createdAt = 1),
+        tombstones = emptyList(),
+        createdAtEpochMillis = 1,
+    )
 
     @Test
     fun authoritativeDiscoveryRejectsCorruptJournalInsteadOfTreatingItAsAbsent() = runBlocking {

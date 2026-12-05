@@ -106,6 +106,10 @@ class PanCloudApiClient(
         execute(HttpMethod.Delete, "/files/$fileId")
     }
 
+    internal suspend fun renameFile(fileId: String, name: String) {
+        execute(HttpMethod.Put, "/files/$fileId/rename", body = encodeBody(mapOf("name" to name)))
+    }
+
     suspend fun storage(): PanCloudStorage = callFor(HttpMethod.Get, "/user/storage")
 
     // --- 上传 ---

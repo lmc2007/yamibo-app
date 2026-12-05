@@ -11,6 +11,9 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import me.thenano.yamibo.yamibo_app.Database
 import me.thenano.yamibo.yamibo_app.repository.appsync.engine.DatabaseSyncDomainMaterializer
 import me.thenano.yamibo.yamibo_app.repository.appsync.engine.OperationSyncEngine
@@ -230,6 +233,14 @@ class PanCloudRecoveryIntegrationTest {
                     val id = path.removePrefix("/api/files/").removeSuffix("/download")
                     if (id in failedDownloads) respond("failure", HttpStatusCode.InternalServerError)
                     else respond(files.getValue(id).content.encodeToByteArray(), HttpStatusCode.OK)
+                }
+                path.startsWith("/api/files/") && path.endsWith("/rename") && request.method == HttpMethod.Put -> {
+                    val id = path.removePrefix("/api/files/").removeSuffix("/rename")
+                    val name = Json.parseToJsonElement(request.body.toByteArray().decodeToString())
+                        .jsonObject.getValue("name").jsonPrimitive.content
+                    check(files.none { (otherId, file) -> otherId != id && file.name == name })
+                    files[id] = files.getValue(id).copy(name = name)
+                    respond("""{"success":true}""", HttpStatusCode.OK, jsonHeaders)
                 }
                 path.startsWith("/api/files/") && request.method == HttpMethod.Delete -> {
                     files.remove(path.removePrefix("/api/files/"))

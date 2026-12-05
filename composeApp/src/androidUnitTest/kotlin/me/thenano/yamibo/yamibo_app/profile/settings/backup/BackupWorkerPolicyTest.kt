@@ -1,27 +1,79 @@
 package me.thenano.yamibo.yamibo_app.profile.settings.backup
 
+import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import me.thenano.yamibo.yamibo_app.repository.BackupRepository
+import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudSessionState
+import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudSessionState.Active
+import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudSessionState.Expired
+import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudSessionState.LoggedOut
+import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudSessionState.Unknown
 
 class BackupWorkerPolicyTest {
 
     @Test
     fun cloudEnabledAndLoggedInTargetsCloudOnly() {
-        assertEquals(AutomaticBackupTarget.CLOUD, resolveAutomaticBackupTarget(true, true))
+        assertEquals(AutomaticBackupTarget.CLOUD, resolveAutomaticBackupTarget(true, Active))
     }
 
     @Test
     fun cloudEnabledWithoutLoginNeverFallsBackToLocal() {
-        assertEquals(AutomaticBackupTarget.CLOUD_UNAVAILABLE, resolveAutomaticBackupTarget(true, false))
+        assertEquals(AutomaticBackupTarget.CLOUD_UNAVAILABLE, resolveAutomaticBackupTarget(true, LoggedOut))
+    }
+
+    @Test
+    fun expiredCredentialsRequireSignInEvenWhenRestoreReturnsAnError() {
+        assertEquals(
+            AutomaticBackupTarget.CLOUD_UNAVAILABLE,
+            resolveAutomaticBackupTarget(true, Expired, IOException("refresh rejected")),
+        )
+    }
+
+    @Test
+    fun unverifiedSessionAfterNetworkFailureRetriesInsteadOfReportingLogout() {
+        assertEquals(
+            AutomaticBackupTarget.CLOUD_RETRY,
+            resolveAutomaticBackupTarget(true, Unknown, IOException("timeout")),
+        )
+    }
+
+    @Test
+    fun rejectedRefreshRetriesIfPasswordReloginDidNotConfirmExpiredCredentials() {
+        assertEquals(
+            AutomaticBackupTarget.CLOUD_RETRY,
+            resolveAutomaticBackupTarget(true, Unknown, IllegalStateException("HTTP 401")),
+        )
+    }
+
+    @Test
+    fun failedRestoreDoesNotUsePreviouslyActiveSession() {
+        assertEquals(
+            AutomaticBackupTarget.CLOUD_RETRY,
+            resolveAutomaticBackupTarget(true, Active, IOException("timeout")),
+        )
+    }
+
+    @Test
+    fun cancellationIsNotReportedAsASignInOrRetryFailure() {
+        val cancellation = CancellationException("worker cancelled")
+
+        assertSame(cancellation, assertFailsWith<CancellationException> {
+            resolveAutomaticBackupTarget(true, Unknown, cancellation)
+        })
     }
 
     @Test
     fun cloudDisabledTargetsLocalRegardlessOfCloudLoginState() {
-        assertEquals(AutomaticBackupTarget.LOCAL, resolveAutomaticBackupTarget(false, false))
-        assertEquals(AutomaticBackupTarget.LOCAL, resolveAutomaticBackupTarget(false, true))
+        assertEquals(AutomaticBackupTarget.LOCAL, resolveAutomaticBackupTarget(false, null))
+        PanCloudSessionState.entries.forEach { state ->
+            assertEquals(AutomaticBackupTarget.LOCAL, resolveAutomaticBackupTarget(false, state))
+        }
     }
 
     @Test

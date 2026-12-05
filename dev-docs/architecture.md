@@ -294,9 +294,13 @@ AppSync 把收藏/设置/阅读记录同步到云端，`shared/.../repository/ap
 
 #### 增量同步 remote `shared/.../repository/appsync/remote/`
 
-- `PanCloudJournalRemote`：实现 `AppSyncJournalRemote`，把 Index / Journal / Checkpoint 映射为网盘文件
-  `index.json` / `journal-<replicaKey>.json` / `checkpoint-<id>.json`；single-writer（每设备只写自己的
-  Journal）规避网盘无 CAS 的并发覆盖；按 `updated_at` 做进程内增量下载。
+- `PanCloudJournalRemote`：从 `yamibo` 文件夹读取 Index、Journal、Checkpoint，验证信封后按论坛账号筛选，
+  检查点保留规则也只处理该账号。增量下载缓存同时校验文件 ID 和 `updated_at`。
+- 每个设备只写自己的 `journal-<replicaKey>.json`。先上传临时文件并读回校验，再以重命名切换；旧日志先转为
+  `yamibo-previous-*`，新版正式文件可发现且指纹验证通过后才清理旧文件。中断期间新版客户端能读取旧副本；
+  网盘没有原子替换，同一网盘的设备应一起升级，否则旧客户端在中断窗口可能看不到该日志。
+- 新检查点用包含账号、逻辑检查点和文件 ID 的独立文件名，继续读取旧版 `checkpoint-<id>.json`。
+  发布读回验证，保留上限按逻辑检查点 ID 计算，不因多设备同时发布同一检查点而挤掉另一个恢复基准。
 - `SwitchableAppSyncJournalRemote` + `AppSyncBackend` 设置：按 `appsync.backend` 在论坛 Blog / 网盘间
   **二选一**。`AppSyncService.attachPanCloud(...)` 延迟注入网盘 remote，`resetForBackendSwitch()` 切换后
   重置 installation 重新 Seed/Join。
@@ -318,7 +322,8 @@ AppSync 把收藏/设置/阅读记录同步到云端，`shared/.../repository/ap
 #### 调度
 
 - `BackupWorker`：`backupToCloudEnabled` OFF → 仅本地定期备份；ON → 仅网盘（不落本地、不要求已选本地文件夹）。
-  本地与网盘自动备份都按 `backupMaxAutoFiles` 清理。
+  本地与网盘自动备份都按 `backupMaxAutoFiles` 清理。网盘会话暂时无法恢复时重试；确实未登录或凭证失效时提示登录。
+- iOS 目前只支持手动备份，不显示定期备份周期和保留设置。
 - 云端同步静默执行：同步用应用级 `LocalAppCoroutineScope`，返回主页不中断。
 
 ## 8. 平台实现要点
