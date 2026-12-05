@@ -905,6 +905,7 @@ internal enum class AppSyncRuntimeLogTitle {
     Progress,
     Completed,
     RetryScheduled,
+    AlreadyRunning,
     AuthenticationRequired,
     ProviderPaused,
     Quarantined,
@@ -916,6 +917,7 @@ internal fun appSyncRuntimeLogTitle(kind: AppSyncRuntimeLogKind): AppSyncRuntime
     AppSyncRuntimeLogKind.Progress -> AppSyncRuntimeLogTitle.Progress
     AppSyncRuntimeLogKind.Completed -> AppSyncRuntimeLogTitle.Completed
     AppSyncRuntimeLogKind.RetryScheduled -> AppSyncRuntimeLogTitle.RetryScheduled
+    AppSyncRuntimeLogKind.AlreadyRunning -> AppSyncRuntimeLogTitle.AlreadyRunning
     AppSyncRuntimeLogKind.AuthenticationRequired -> AppSyncRuntimeLogTitle.AuthenticationRequired
     AppSyncRuntimeLogKind.ProviderPaused -> AppSyncRuntimeLogTitle.ProviderPaused
     AppSyncRuntimeLogKind.Quarantined -> AppSyncRuntimeLogTitle.Quarantined
@@ -928,6 +930,7 @@ private fun appSyncRuntimeLogKindText(kind: AppSyncRuntimeLogKind): String =
         AppSyncRuntimeLogTitle.Progress -> i18n("同步階段更新")
         AppSyncRuntimeLogTitle.Completed -> i18n("同步完成")
         AppSyncRuntimeLogTitle.RetryScheduled -> i18n("已排定重試")
+        AppSyncRuntimeLogTitle.AlreadyRunning -> i18n("已有同步任务执行中")
         AppSyncRuntimeLogTitle.AuthenticationRequired -> i18n("需要重新登入")
         AppSyncRuntimeLogTitle.ProviderPaused -> i18n("雲端服務暫停")
         AppSyncRuntimeLogTitle.Quarantined -> i18n("同步資料已隔離")
@@ -964,6 +967,7 @@ private fun appSyncRuntimeLogCountsText(entry: AppSyncRuntimeLogEntry): String {
 
 private val RUNTIME_LOG_WARNING_KINDS = setOf(
     AppSyncRuntimeLogKind.RetryScheduled,
+    AppSyncRuntimeLogKind.AlreadyRunning,
     AppSyncRuntimeLogKind.AuthenticationRequired,
     AppSyncRuntimeLogKind.ProviderPaused,
     AppSyncRuntimeLogKind.Quarantined,

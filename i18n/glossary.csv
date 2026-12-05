@@ -1025,3 +1025,4 @@ GitHub 直連,GitHub direct,GitHub 直連,GitHub 直连
 登入憑證、備份路徑、匯入字型和離線檔案保留在各裝置。,"Sign-in credentials, backup paths, imported fonts, and offline files stay on each device.",登入憑證、備份路徑、匯入字型和離線檔案保留在各裝置。,登录凭据、备份路径、导入字体和离线文件保留在各设备。
 一般同步會自動合併各裝置的變更。,Regular sync automatically merges changes from your devices.,一般同步會自動合併各裝置的變更。,普通同步会自动合并各设备的更改。
 更新紀錄類型無效,The update record type is invalid.,更新紀錄類型無效,更新记录类型无效
+已有同步任务执行中,A sync task is already running,已有同步任务执行中,已有同步任务正在运行
