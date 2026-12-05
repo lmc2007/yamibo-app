@@ -498,10 +498,14 @@ class AppSyncService(
         domainState = domainState,
         nowMillis = nowMillis,
     )
-    private val mutableStatus: MutableStateFlow<AppSyncServiceStatus>
+    private val runtimeLog = AppSyncRuntimeLog(nowMillis)
+    private val mutableStatus: AppSyncStatusState
 
     val status: StateFlow<AppSyncServiceStatus>
-        get() = mutableStatus.asStateFlow()
+        get() = mutableStatus.flow
+
+    val runtimeLogEntries: StateFlow<List<AppSyncRuntimeLogEntry>>
+        get() = runtimeLog.entries
 
     init {
         val generation = settingsStore.getString(DATABASE_GENERATION_KEY, "").ifBlank {
@@ -524,12 +528,13 @@ class AppSyncService(
             }
         }
         domainState.reconcileProjections()
-        mutableStatus = MutableStateFlow(
+        mutableStatus = AppSyncStatusState(
             statusFor(
                 installation.state,
                 "尚未開始同步",
                 AppSyncStatusMessage.NotStarted,
             ),
+            runtimeLog::recordTransition,
         )
     }
 

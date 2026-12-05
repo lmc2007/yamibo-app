@@ -63,11 +63,14 @@ import me.thenano.yamibo.yamibo_app.profile.settings.components.SettingsChipRow
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncChangeAction
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncChangeDirection
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncJournalRetirementMessage
+import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncRuntimeLogEntry
+import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncRuntimeLogKind
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncServicePhase
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncStatusMessage
 import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudSessionState
 import me.thenano.yamibo.yamibo_app.repository.settings.AppSyncBackend
 import me.thenano.yamibo.yamibo_app.util.time.FixedScheduleInterval
+import me.thenano.yamibo.yamibo_app.util.time.formatDateTime
 import me.thenano.yamibo.yamibo_app.util.state
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -83,9 +86,12 @@ internal fun AppSyncSettingsScreen(
         service?.let { AppSyncCloudUiController(it, scope, scheduler) } ?: StubCloudSyncUiController
     }
     val state by activeController.state.collectAsState()
+    val runtimeLogFlow = service?.runtimeLogEntries
+    val runtimeLog by (runtimeLogFlow?.collectAsState() ?: remember { mutableStateOf(emptyList()) })
 
     AppSyncSettingsContent(
         state = state,
+        runtimeLog = runtimeLog,
         onBack = { navigator.pop() },
         onRefresh = activeController::refresh,
         onClearCloudLinkCache = activeController::clearCloudLinkCache,
@@ -116,9 +122,11 @@ internal fun AppSyncSettingsContent(
     onRequestForce: (CloudSyncForceDirection) -> Unit,
     onConfirmForce: (CloudSyncForcePreview) -> Unit,
     onClearForcePreview: () -> Unit,
+    runtimeLog: List<AppSyncRuntimeLogEntry> = emptyList(),
 ) {
     val colors = YamiboTheme.colors
     var detailsExpanded by remember { mutableStateOf(true) }
+    var runtimeLogExpanded by remember { mutableStateOf(true) }
     var showDeleteConfirmation by remember { mutableStateOf(false) }
 
     Scaffold(
@@ -188,6 +196,13 @@ internal fun AppSyncSettingsContent(
                     details = state.details,
                     changes = state.changes,
                     onExpandedChange = { detailsExpanded = it },
+                )
+            }
+            CloudCard(contentPadding = 0.dp) {
+                SyncRuntimeLogSection(
+                    entries = runtimeLog,
+                    expanded = runtimeLogExpanded,
+                    onExpandedChange = { runtimeLogExpanded = it },
                 )
             }
             CloudCard(contentPadding = 0.dp) {
@@ -780,6 +795,180 @@ private fun SyncDetailsSection(
         }
     }
 }
+
+@Composable
+private fun SyncRuntimeLogSection(
+    entries: List<AppSyncRuntimeLogEntry>,
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
+) {
+    val colors = YamiboTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("app_sync_runtime_log"),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                ) { onExpandedChange(!expanded) }
+                .padding(horizontal = 16.dp)
+                .testTag("app_sync_runtime_log_toggle"),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = i18n("同步日誌"),
+                color = colors.textStrong,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            if (entries.isNotEmpty()) {
+                Text(
+                    text = entries.size.toString(),
+                    color = colors.textOnSurface,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(end = 8.dp),
+                )
+            }
+            Icon(
+                imageVector = YamiboIcons.ChevronUp,
+                contentDescription = if (expanded) i18n("收合同步日誌") else i18n("展開同步日誌"),
+                tint = colors.brownPrimary,
+                modifier = Modifier
+                    .size(20.dp)
+                    .graphicsLayer { rotationZ = if (expanded) 0f else 180f },
+            )
+        }
+        if (expanded) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 16.dp, bottom = 16.dp)
+                    .testTag("app_sync_runtime_log_content"),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (entries.isEmpty()) {
+                    Text(
+                        text = appSyncRuntimeLogEmptyText(),
+                        color = colors.textOnSurface,
+                        fontSize = 13.sp,
+                    )
+                } else {
+                    entries.asReversed().forEachIndexed { index, entry ->
+                        if (index > 0) HorizontalDivider(color = colors.brownLight.copy(alpha = 0.2f))
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = appSyncRuntimeLogKindText(entry.kind),
+                                    color = if (entry.kind in RUNTIME_LOG_WARNING_KINDS) {
+                                        colors.redAccent
+                                    } else {
+                                        colors.textStrong
+                                    },
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = formatDateTime(entry.atEpochMillis),
+                                    color = colors.textOnSurface,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            Text(
+                                text = i18n(
+                                    "{} · {}",
+                                    cloudSyncPhaseText(entry.phase),
+                                    appSyncRuntimeLogCountsText(entry),
+                                ),
+                                color = colors.textOnSurface,
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal enum class AppSyncRuntimeLogTitle {
+    Started,
+    Progress,
+    Completed,
+    RetryScheduled,
+    AuthenticationRequired,
+    ProviderPaused,
+    Quarantined,
+    RecoveryNeedsAttention,
+}
+
+internal fun appSyncRuntimeLogTitle(kind: AppSyncRuntimeLogKind): AppSyncRuntimeLogTitle = when (kind) {
+    AppSyncRuntimeLogKind.Started -> AppSyncRuntimeLogTitle.Started
+    AppSyncRuntimeLogKind.Progress -> AppSyncRuntimeLogTitle.Progress
+    AppSyncRuntimeLogKind.Completed -> AppSyncRuntimeLogTitle.Completed
+    AppSyncRuntimeLogKind.RetryScheduled -> AppSyncRuntimeLogTitle.RetryScheduled
+    AppSyncRuntimeLogKind.AuthenticationRequired -> AppSyncRuntimeLogTitle.AuthenticationRequired
+    AppSyncRuntimeLogKind.ProviderPaused -> AppSyncRuntimeLogTitle.ProviderPaused
+    AppSyncRuntimeLogKind.Quarantined -> AppSyncRuntimeLogTitle.Quarantined
+    AppSyncRuntimeLogKind.RecoveryNeedsAttention -> AppSyncRuntimeLogTitle.RecoveryNeedsAttention
+}
+
+private fun appSyncRuntimeLogKindText(kind: AppSyncRuntimeLogKind): String =
+    when (appSyncRuntimeLogTitle(kind)) {
+        AppSyncRuntimeLogTitle.Started -> i18n("同步開始")
+        AppSyncRuntimeLogTitle.Progress -> i18n("同步階段更新")
+        AppSyncRuntimeLogTitle.Completed -> i18n("同步完成")
+        AppSyncRuntimeLogTitle.RetryScheduled -> i18n("已排定重試")
+        AppSyncRuntimeLogTitle.AuthenticationRequired -> i18n("需要重新登入")
+        AppSyncRuntimeLogTitle.ProviderPaused -> i18n("雲端服務暫停")
+        AppSyncRuntimeLogTitle.Quarantined -> i18n("同步資料已隔離")
+        AppSyncRuntimeLogTitle.RecoveryNeedsAttention -> i18n("復原需要處理")
+    }
+
+internal data class AppSyncRuntimeLogCounts(
+    val received: Int?,
+    val acknowledged: Int?,
+    val pending: Int,
+)
+
+internal fun appSyncRuntimeLogCounts(entry: AppSyncRuntimeLogEntry) = AppSyncRuntimeLogCounts(
+    received = entry.receivedCount,
+    acknowledged = entry.acknowledgedCount,
+    pending = entry.pendingOperationCount,
+)
+
+private fun appSyncRuntimeLogEmptyText(): String = i18n("同步後會顯示本次執行記錄")
+
+private fun appSyncRuntimeLogCountsText(entry: AppSyncRuntimeLogEntry): String {
+    val counts = appSyncRuntimeLogCounts(entry)
+    return if (counts.received != null && counts.acknowledged != null) {
+        i18n(
+            "接收 {}、確認 {}、待上傳 {}",
+            counts.received,
+            counts.acknowledged,
+            counts.pending,
+        )
+    } else {
+        i18n("待上傳 {}", counts.pending)
+    }
+}
+
+private val RUNTIME_LOG_WARNING_KINDS = setOf(
+    AppSyncRuntimeLogKind.RetryScheduled,
+    AppSyncRuntimeLogKind.AuthenticationRequired,
+    AppSyncRuntimeLogKind.ProviderPaused,
+    AppSyncRuntimeLogKind.Quarantined,
+    AppSyncRuntimeLogKind.RecoveryNeedsAttention,
+)
 
 @Composable
 private fun CloudCard(
