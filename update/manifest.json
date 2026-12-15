@@ -1,8 +1,8 @@
 {
   "channel": "stable",
-  "versionName": "1.0.2",
-  "versionCode": 31,
+  "versionName": "1.0.3",
+  "versionCode": 32,
   "isReady": false,
-  "releaseNotes": "Distinguish already-running sync events",
+  "releaseNotes": "close cancelled home responses off the main thread",
   "assets": []
 }
