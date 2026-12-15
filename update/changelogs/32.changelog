@@ -1,0 +1,39 @@
+# stable-1.0.3
+
+修复 :
+- close cancelled home responses off the main thread
+- persist the latest page and block when leaving the reader
+- make DiskCacheImpl L1 map thread-safe and serialize LRU eviction
+- share app database driver and configure iOS busy timeout
+- dismiss keyboard on search submit, tap outside, and scroll
+
+更改 :
+- isolate KMP repository contracts and preserve coroutine cancellation
+- prioritize visible content and stabilize image layout on entry
+- separate loading and layout, retry pending progress and share favorite actions
+- share window bindings and keep one account-aware download queue per process
+- share SQLDelight persistence and reject stale catalog retries
+- move opening text layout off the UI thread and isolate scroll updates
+- reuse collection ordering, subscriptions and platform stores
+- avoid redundant pagination probes and repeated rich-text work
+- share keyboard dismissal across search actions
+
+其他 :
+- Update AGENTS.md
+- clarify Kotlin imports, qualifiers and duration overloads
+- check local Reims-Go eligibility before Apple validation
+- prepare stable 0.1.1 (13)
+- Preserve cache recency and finish pending disk eviction
+- Keep repository instructions in the separate main commit
+- Document project conventions and where to deliver changes
+- Share the foreground database directly at both app entry points
+- Prefetch the existing iOS download index key after the first frame
+- Limit daily downloads per device and support account-bound offline library transfers
+- Reuse the common integer boundary search on Kotlin Native
+- Import the multiplatform IO dispatcher for forum caches and navigation
+- Keep crash report actions on one row on Android and iOS
+- Keep the manga catalog inside system bars and match the navigation bar to the toolbar
+- Keep moved thread redirects from overriding the source forum
+- Reuse forum listing and thread metadata when opening readers
+- Reuse parsed whole-post HTML across reader modes
+- Reduce repeated HTML, image and pagination work in readers

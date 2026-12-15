@@ -1,0 +1,17 @@
+{
+  "channel": "stable",
+  "versionName": "1.0.3",
+  "versionCode": 32,
+  "isReady": true,
+  "releaseNotes": "# stable-1.0.3\n\n修复 :\n- close cancelled home responses off the main thread\n- persist the latest page and block when leaving the reader\n- make DiskCacheImpl L1 map thread-safe and serialize LRU eviction\n- share app database driver and configure iOS busy timeout\n- dismiss keyboard on search submit, tap outside, and scroll\n\n更改 :\n- isolate KMP repository contracts and preserve coroutine cancellation\n- prioritize visible content and stabilize image layout on entry\n- separate loading and layout, retry pending progress and share favorite actions\n- share window bindings and keep one account-aware download queue per process\n- share SQLDelight persistence and reject stale catalog retries\n- move opening text layout off the UI thread and isolate scroll updates\n- reuse collection ordering, subscriptions and platform stores\n- avoid redundant pagination probes and repeated rich-text work\n- share keyboard dismissal across search actions\n\n其他 :\n- Update AGENTS.md\n- clarify Kotlin imports, qualifiers and duration overloads\n- check local Reims-Go eligibility before Apple validation\n- prepare stable 0.1.1 (13)\n- Preserve cache recency and finish pending disk eviction\n- Keep repository instructions in the separate main commit\n- Document project conventions and where to deliver changes\n- Share the foreground database directly at both app entry points\n- Prefetch the existing iOS download index key after the first frame\n- Limit daily downloads per device and support account-bound offline library transfers\n- Reuse the common integer boundary search on Kotlin Native\n- Import the multiplatform IO dispatcher for forum caches and navigation\n- Keep crash report actions on one row on Android and iOS\n- Keep the manga catalog inside system bars and match the navigation bar to the toolbar\n- Keep moved thread redirects from overriding the source forum\n- Reuse forum listing and thread metadata when opening readers\n- Reuse parsed whole-post HTML across reader modes\n- Reduce repeated HTML, image and pagination work in readers\n",
+  "assets": [
+    {
+      "platform": "android",
+      "type": "universal-apk",
+      "url": "https://github.com/lmc2007/yamibo-app/releases/download/32/yamibo-stable-v1.0.3.apk",
+      "sha256": "de85d0a685ae8b36b49695b38a736c17d701a6fe20a919973e36aa3fc1649c3f",
+      "size": 20530083
+    }
+  ],
+  "releaseUrl": "https://github.com/lmc2007/yamibo-app/releases/tag/32"
+}
