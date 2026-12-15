@@ -20,6 +20,7 @@ import com.fleeksoft.ksoup.nodes.Node
 import com.fleeksoft.ksoup.nodes.TextNode
 
 object HtmlParser {
+    private val fontSizePattern = Regex("^([\\d.]+)\\s*(px|pt|em)$")
 
     private data class ParsedAttachment(
         val url: String,
@@ -42,18 +43,9 @@ object HtmlParser {
 
     /** Parses raw HTML string into a list of HtmlBlock for Compose to render */
     fun parseHtml(html: String): List<HtmlBlock> {
-        // Keep HTML entities intact so Ksoup decodes spaces such as &nbsp; with their real width.
-        val document = visibleReaderHtml(html)
-
         val blocks = mutableListOf<HtmlBlock>()
-        val globalBuilder = AnnotatedString.Builder()
-        // Cheap text mirror for the AnnotatedString builder. Looking at the builder
-        // through toAnnotatedString() on every appended space/newline copies the whole
-        // accumulated text and turns long posts into O(n^2) work, so the tail state is
-        // tracked incrementally instead.
-        val plainText = StringBuilder()
-        var lastAppendedChar: Char? = null
-        var trailingNewlineCount = 0
+        var globalBuilder = AnnotatedString.Builder()
+        var rubyCounter = 0
         var lastCommitIndex = 0
         var currentLinkHref: String? = null
         var blockCounter = 0
@@ -61,42 +53,58 @@ object HtmlParser {
         var explicitBreaksSinceCommit = 0
         val pendingRubies = mutableListOf<PendingRuby>()
 
+        var rubyTextBuffer: StringBuilder? = null
+        var lastChar = ' '
+        var tailNewlines = 0
+        var lastNonWhitespace = -1
+
         fun appendChar(char: Char) {
-            globalBuilder.append(char.toString())
-            plainText.append(char)
-            if (char == '\n') {
-                trailingNewlineCount++
-            } else {
-                trailingNewlineCount = 0
-            }
-            lastAppendedChar = char
+            globalBuilder.append(char)
+            rubyTextBuffer?.append(char)
+            lastChar = char
+            tailNewlines = if (char == '\n') tailNewlines + 1 else 0
         }
 
         fun appendLineBreak(maxConsecutive: Int = 2, explicit: Boolean = false) {
             if (explicit) {
                 explicitBreaksSinceCommit++
             }
-            if (plainText.isEmpty() && !explicit) return
-            if (trailingNewlineCount < maxConsecutive) {
+            if (globalBuilder.length == 0 && !explicit) return
+            if (tailNewlines < maxConsecutive) {
                 appendChar('\n')
             }
         }
 
         fun appendCollapsibleSpace() {
-            if (plainText.isEmpty()) return
-            val last = lastAppendedChar
-            if (last != null && last != ' ' && last != '\n' && last != '\u3000') {
+            if (globalBuilder.length == 0) return
+            if (lastChar != ' ' && lastChar != '\n' && lastChar != '\u3000') {
                 appendChar(' ')
             }
         }
 
-        fun appendTextNodeText(text: String) {
-            text.forEach { char ->
-                when (char) {
-                    '\u00A0' -> appendChar('\u3000')
-                    ' ', '\n', '\t', '\u000C' -> appendCollapsibleSpace()
-                    else -> appendChar(char)
+        fun appendTextNodeText(text: String, from: Int = 0, until: Int = text.length) {
+            if (currentLinkHref != null && text.any { !it.isWhitespace() }) {
+                // All anchor boundaries lie between text nodes.
+                lastNonWhitespace = globalBuilder.length
+            }
+            var start = from
+            for (index in from until until) {
+                val char = text[index]
+                if (char != '\u00a0' && char != ' ' && char != '\n' && char != '\t' && char != '\u000c') continue
+                if (start < index) {
+                    globalBuilder.append(text, start, index)
+                    rubyTextBuffer?.appendRange(text, start, index)
+                    lastChar = text[index - 1]
+                    tailNewlines = 0
                 }
+                if (char == '\u00a0') appendChar('\u3000') else appendCollapsibleSpace()
+                start = index + 1
+            }
+            if (start < until) {
+                globalBuilder.append(text, start, until)
+                rubyTextBuffer?.appendRange(text, start, until)
+                lastChar = text[until - 1]
+                tailNewlines = 0
             }
         }
 
@@ -284,6 +292,10 @@ object HtmlParser {
                             val rtNodes = node.children().filter { it.tagName().equals("rt", ignoreCase = true) }
                             val rubyText = rtNodes.joinToString(separator = "") { it.text() }.trim()
                             val start = globalBuilder.length
+                            val outerBuffer = rubyTextBuffer
+                            val buffer = outerBuffer ?: StringBuilder()
+                            val bufferStart = buffer.length
+                            rubyTextBuffer = buffer
                             node.childNodes()
                                 .filterNot {
                                     it is Element &&
@@ -292,9 +304,10 @@ object HtmlParser {
                                 }
                                 .forEach { parseNode(it, parentAlign) }
                             val end = globalBuilder.length
-                            val baseText = plainText.substring(start, end).trim()
+                            rubyTextBuffer = outerBuffer
+                            val baseText = buffer.substring(bufferStart).trim()
                             if (start < end && baseText.isNotBlank() && rubyText.isNotBlank()) {
-                                val id = hashId("ruby", "$baseText|$rubyText", pendingRubies.size)
+                                val id = hashId("ruby", "$baseText|$rubyText", rubyCounter++)
                                 pendingRubies += PendingRuby(
                                     start = start,
                                     ruby = HtmlBlock.RubyText(
@@ -331,12 +344,9 @@ object HtmlParser {
                             }
                             val end = globalBuilder.length
                             
-                            if (href.isNotBlank() && start < end) {
-                                val textContent = plainText.substring(start, end)
-                                if (textContent.trim().isNotEmpty()) {
-                                    globalBuilder.addStringAnnotation("URL", href, start, end)
-                                    globalBuilder.addStyle(SpanStyle(textDecoration = TextDecoration.Underline), start, end)
-                                }
+                            if (href.isNotBlank() && lastNonWhitespace >= start) {
+                                globalBuilder.addStringAnnotation("URL", href, start, end)
+                                globalBuilder.addStyle(SpanStyle(textDecoration = TextDecoration.Underline), start, end)
                             }
                             currentLinkHref = prevLink
                         }
@@ -371,10 +381,56 @@ object HtmlParser {
             }
         }
 
-        document.body().childNodes().forEach { parseNode(it) }
+        if (hasOnlyTextAndBreaks(html)) {
+            var cursor = 0
+            while (cursor < html.length) {
+                val nextBreak = html.indexOf('<', cursor)
+                if (nextBreak < 0) {
+                    appendTextNodeText(html, cursor)
+                    break
+                }
+                appendTextNodeText(html, cursor, nextBreak)
+                appendLineBreak(explicit = true)
+                cursor = nextBreak + 4
+            }
+        } else {
+            // Ksoup handles character references, visibility rules, and all other markup.
+            visibleReaderHtml(html).body().childNodes().forEach { node ->
+                val previousCommit = lastCommitIndex
+                parseNode(node)
+                // Only closed top-level nodes can release the committed prefix. Nested
+                // styles, ruby and links may still refer to earlier builder offsets.
+                if (lastCommitIndex != previousCommit && lastCommitIndex >= 1024 &&
+                    lastCommitIndex == globalBuilder.length &&
+                    globalBuilder.toAnnotatedString().spanStyles.none { it.start == lastCommitIndex }
+                ) {
+                    // Retain one consumed character so subSequence still clips empty
+                    // trailing spans, even when the next block has no whitespace.
+                    globalBuilder = AnnotatedString.Builder().apply { append(lastChar) }
+                    lastCommitIndex = 1
+                    lastNonWhitespace = -1
+                    pendingRubies.clear()
+                }
+            }
+        }
         commitText()
 
         return blocks
+    }
+
+    private fun hasOnlyTextAndBreaks(html: String): Boolean {
+        var index = 0
+        while (index < html.length) {
+            when (html[index]) {
+                '<' -> {
+                    if (!html.startsWith("<br>", index)) return false
+                    index += 4
+                }
+                '&', '\r', '\u0000', '\uffff' -> return false
+                else -> index++
+            }
+        }
+        return true
     }
 
     private fun decodeCloudflareEmail(encoded: String): String? {
@@ -519,7 +575,7 @@ object HtmlParser {
         }
 
         // Support font-size: Npx / Npt / Nem
-        val fontSizeMatch = declarations["font-size"]?.let { Regex("^([\\d.]+)\\s*(px|pt|em)$").find(it) }
+        val fontSizeMatch = declarations["font-size"]?.let(fontSizePattern::find)
         fontSizeMatch?.let { match ->
             val value = match.groupValues[1].toFloatOrNull()
             val unit = match.groupValues[2]

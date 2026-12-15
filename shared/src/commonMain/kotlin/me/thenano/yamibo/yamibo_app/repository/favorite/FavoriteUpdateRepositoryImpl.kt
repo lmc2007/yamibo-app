@@ -1109,7 +1109,7 @@ class FavoriteUpdateRepositoryImpl internal constructor(
         val targetMode = TargetMode.entries.firstOrNull { it.name == mode } ?: return null
         return UpdateEvent(
             id = id,
-            targetType = FavoriteStoreRepository.FavoriteTargetType.fromStorage(targetType),
+            targetType = favoriteTargetTypeFromStorage(targetType),
             targetId = targetId,
             authorId = authorId?.takeIf { it != 0L },
             fid = fid?.toInt(),

@@ -9,8 +9,10 @@ import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import kotlinx.coroutines.CancellationException
 import me.thenano.yamibo.yamibo_app.Logger
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupStorageProvider
+import me.thenano.yamibo.yamibo_app.repository.backup.runBackupIo
 import me.thenano.yamibo.yamibo_app.repository.download.isTransientStorageFailure
 import me.thenano.yamibo.yamibo_app.repository.settings.AppSettingsRepository
 
@@ -21,18 +23,17 @@ class AndroidBackupStorageProvider(
     private val appContext = context.applicationContext
     private val resolver = appContext.contentResolver
 
-    private inline fun <T> backupResult(operation: String, block: () -> T): Result<T> =
-        runCatching(block)
-            .onFailure { Logger.e(TAG, "$operation failed", it) }
-
-    override suspend fun getSelectedFolderLabel(): String? = when (val location = resolveLocation()) {
-        is BackupLocation.Tree -> queryDisplayName(rootDocumentUri(location.uri)) ?: "YamiboApp"
-        BackupLocation.DefaultFolder -> DEFAULT_FOLDER_LABEL
-        null -> null
-    }
+    override suspend fun getSelectedFolderLabel(): String? =
+        runBackupIo(TAG, "getSelectedFolderLabel") {
+            when (val location = resolveLocation()) {
+                is BackupLocation.Tree -> queryDisplayName(rootDocumentUri(location.uri)) ?: "YamiboApp"
+                BackupLocation.DefaultFolder -> DEFAULT_FOLDER_LABEL
+                null -> null
+            }
+        }.getOrNull()
 
     @SuppressLint("UseKtx")
-    override suspend fun setSelectedFolder(uri: String): Result<Unit> = backupResult("setSelectedFolder") {
+    override suspend fun setSelectedFolder(uri: String): Result<Unit> = runBackupIo(TAG, "setSelectedFolder") {
         val parsed = Uri.parse(uri)
         val alreadyGranted = resolver.persistedUriPermissions.any {
             it.uri == parsed && it.isReadPermission && it.isWritePermission
@@ -44,6 +45,7 @@ class AndroidBackupStorageProvider(
                     IntentFlags.READ_WRITE,
                 )
             }.getOrElse { error ->
+                if (error is CancellationException) throw error
                 // 授權無法持久化：即使現在可用，重啟後也會失效並在 UI 執行緒拋
                 // SecurityException 閃退，因此拒絕接受此資料夾而不是殘留一個失效 URI。
                 throw IllegalStateException(
@@ -52,12 +54,12 @@ class AndroidBackupStorageProvider(
             }
         }
         appSettingsRepository.selectBackupFolder(uri)
-    }.map { }
+    }
 
     override suspend fun writeBackupFile(
         fileName: String,
         bytes: ByteArray,
-    ): Result<BackupRepository.BackupFileInfo> = backupResult("writeBackupFile fileName=$fileName") {
+    ): Result<BackupRepository.BackupFileInfo> = runBackupIo(TAG, "writeBackupFile fileName=$fileName") {
         when (val location = resolveLocation()) {
             is BackupLocation.Tree -> writeToTree(location.uri, fileName, bytes)
             BackupLocation.DefaultFolder -> writeToDefaultFolder(fileName, bytes)
@@ -67,24 +69,27 @@ class AndroidBackupStorageProvider(
     }
 
     @SuppressLint("UseKtx")
-    override suspend fun readBackupFile(sourceUri: String): Result<ByteArray> = backupResult("readBackupFile") {
+    override suspend fun readBackupFile(sourceUri: String): Result<ByteArray> = runBackupIo(TAG, "readBackupFile") {
         resolver.openInputStream(Uri.parse(sourceUri))?.use { it.readBytes() }
             ?: error("無法讀取備份檔案")
     }
 
-    override suspend fun listBackupFiles(): List<BackupRepository.BackupFileInfo> = when (val location = resolveLocation()) {
-        is BackupLocation.Tree -> listFromTree(location.uri)
-        BackupLocation.DefaultFolder -> listFromDefaultFolder()
-        null -> emptyList()
-    }
+    override suspend fun listBackupFiles(): List<BackupRepository.BackupFileInfo> =
+        runBackupIo(TAG, "listBackupFiles") {
+            when (val location = resolveLocation()) {
+                is BackupLocation.Tree -> listFromTree(location.uri)
+                BackupLocation.DefaultFolder -> listFromDefaultFolder()
+                null -> emptyList()
+            }
+        }.getOrThrow()
 
     override suspend fun getBackupStorageBytes(): Long =
         listBackupFiles().sumOf { it.bytes }
 
     override suspend fun deleteBackupFile(fileInfo: BackupRepository.BackupFileInfo): Result<Unit> =
-        backupResult("deleteBackupFile name=${fileInfo.name}") {
+        runBackupIo(TAG, "deleteBackupFile name=${fileInfo.name}") {
             deleteFileByUri(fileInfo)
-        }.map { }
+        }
 
     /**
      * 回傳使用者選擇的資料夾 URI；若持久化授權已失效（重裝/還原後 URI 殘留、

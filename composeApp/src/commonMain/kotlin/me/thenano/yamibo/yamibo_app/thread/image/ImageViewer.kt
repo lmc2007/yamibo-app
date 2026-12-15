@@ -1,5 +1,6 @@
 package me.thenano.yamibo.yamibo_app.thread.image
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -44,7 +45,7 @@ import org.jetbrains.compose.resources.painterResource
 import yamibo_app.composeapp.generated.resources.Res
 import yamibo_app.composeapp.generated.resources.image_icon
 
-val LocalReaderOverlayVisible = compositionLocalOf<() -> Boolean> { { false } }
+val LocalReaderOverlayVisible = compositionLocalOf { { false } }
 internal interface ReaderImagePainterCache {
     operator fun get(url: String): Painter?
     fun put(url: String, painter: Painter)
@@ -66,9 +67,10 @@ private class LruReaderImagePainterCache(
     private val maxEntries: Int,
     private val maxPixels: Long = 8_000_000L,
 ) : ReaderImagePainterCache {
-    private val painters = mutableMapOf<String, Painter>()
-    private val accessOrder = ArrayDeque<String>()
-    private val pixelsByUrl = mutableMapOf<String, Long>()
+    private class Entry(val painter: Painter, val pixels: Long)
+
+    // Insertion order is access order: a read moves its entry to the end.
+    private val painters = linkedMapOf<String, Entry>()
     private var retainedPixels = 0L
 
     init {
@@ -78,30 +80,27 @@ private class LruReaderImagePainterCache(
 
     override val size: Int get() = painters.size
 
-    override fun get(url: String): Painter? = painters[url]?.also {
-        accessOrder.remove(url)
-        accessOrder.addLast(url)
+    override fun get(url: String): Painter? {
+        val entry = painters.remove(url) ?: return null
+        painters[url] = entry
+        return entry.painter
     }
 
     override fun put(url: String, painter: Painter) {
-        retainedPixels -= pixelsByUrl.remove(url) ?: 0L
-        painters.remove(url)
-        accessOrder.remove(url)
+        val previous = painters.remove(url)
+        retainedPixels -= previous?.pixels ?: 0L
         val size = painter.intrinsicSize
         val pixels = if (size.width.isFinite() && size.height.isFinite()) {
             (size.width.toDouble() * size.height.toDouble()).toLong().coerceAtLeast(0)
         } else 0L
         // A single giant scan must not keep tens/hundreds of MB alive after scrolling away.
         if (pixels > maxPixels) return
-        pixelsByUrl[url] = pixels
+        painters[url] = if (previous?.painter === painter && previous.pixels == pixels) previous else Entry(painter, pixels)
         retainedPixels += pixels
-        painters[url] = painter
-        accessOrder.remove(url)
-        accessOrder.addLast(url)
-        while (accessOrder.size > maxEntries || retainedPixels > maxPixels) {
-            val removed = accessOrder.removeFirst()
-            painters.remove(removed)
-            retainedPixels -= pixelsByUrl.remove(removed) ?: 0L
+        while (painters.size > maxEntries || retainedPixels > maxPixels) {
+            val iterator = painters.entries.iterator()
+            retainedPixels -= iterator.next().value.pixels
+            iterator.remove()
         }
     }
 }
@@ -140,7 +139,7 @@ fun ImageViewer(
     onRenderedAspectRatioChanged: ((Float) -> Unit)? = null,
 ) {
     val missing = remember(url) { MissingThreadImage.fromReaderUri(url) }
-    val original = normalizeImageUrl(url)
+    val original = remember(url) { normalizeImageUrl(url) }
     val localDownload = missing != null || original.startsWith("yamibo-image://")
     val colors = YamiboTheme.colors
     val errorBgColor = if (isDarkTheme) Color.White.copy(alpha = 0.08f) else colors.readerImageErrorLightSurface
@@ -268,12 +267,22 @@ fun ImageViewer(
     val latestOnDoubleTap by rememberUpdatedState(onDoubleTap)
     val latestEnableContextMenu by rememberUpdatedState(enableContextMenu)
 
-    BoxWithConstraints(
+    @Composable
+    fun Placeholder(content: @Composable (Dp) -> Unit) {
+        if (cachedHeight != null || placeholderAspectRatio == null || placeholderAspectRatio <= 0f) {
+            content(placeholderHeight(0.dp))
+        } else {
+            // Only placeholders estimated from the available width need a subcomposition.
+            BoxWithConstraints(contentAlignment = Alignment.Center) { content(placeholderHeight(maxWidth)) }
+        }
+    }
+
+    Box(
         modifier = modifier
             .then(sizeResolver)
             .then(
                 if (hasGestures) {
-                    Modifier.pointerInput(hasGestures, enableContextMenu) {
+                    Modifier.pointerInput(enableContextMenu) {
                         detectTapGestures(
                             onTap = {
                                 latestOnSingleTap?.invoke()
@@ -294,26 +303,26 @@ fun ImageViewer(
             ),
         contentAlignment = Alignment.Center
     ) {
-        val reservedHeight = placeholderHeight(maxWidth)
-
         Box(
             modifier = (if (fillContainer) Modifier.fillMaxSize() else Modifier.fillMaxWidth())
                 .then(maxRenderedHeight?.let { Modifier.heightIn(max = it) } ?: Modifier),
             contentAlignment = Alignment.Center
         ) {
             if (repairing) {
-                ImageLoadingContent(reservedHeight, onImageRetry = null)
+                Placeholder { ImageLoadingContent(it, onImageRetry = null) }
             } else if (blockedErrorMessage != null && repairedUri == null) {
-                ImageErrorContent(
-                    reservedHeight = reservedHeight,
-                    fullUrl = if (localDownload) failedImageSource(original, missing?.sourceUrl) else diagnosticUrl,
-                    errorMessage = if (localDownload) repairMessage ?: i18n("這張離線圖片無法讀取") else imageErrorForDiagnostics(blockedErrorMessage, fullUrl),
-                    errorBgColor = errorBgColor,
-                    errorTextColor = errorTextColor,
-                    errorSubTextColor = errorSubTextColor,
-                    errorUrlColor = errorUrlColor,
-                    onReload = ::retryFailedImage,
-                )
+                Placeholder { reservedHeight ->
+                    ImageErrorContent(
+                        reservedHeight = reservedHeight,
+                        fullUrl = if (localDownload) failedImageSource(original, missing?.sourceUrl) else diagnosticUrl,
+                        errorMessage = if (localDownload) repairMessage ?: i18n("這張離線圖片無法讀取") else imageErrorForDiagnostics(blockedErrorMessage, fullUrl),
+                        errorBgColor = errorBgColor,
+                        errorTextColor = errorTextColor,
+                        errorSubTextColor = errorSubTextColor,
+                        errorUrlColor = errorUrlColor,
+                        onReload = ::retryFailedImage,
+                    )
+                }
             } else {
                 when (val state = painterState) {
                     is AsyncImagePainter.State.Loading, is AsyncImagePainter.State.Empty -> {
@@ -328,11 +337,13 @@ fun ImageViewer(
                                 contentScale = contentScale
                             )
                         } else if (showLoadingPlaceholder && !suppressLoadingPlaceholderWhenCached) {
-                            ImageLoadingContent(
-                                reservedHeight = reservedHeight,
-                                onImageRetry = onReload,
-                                modifier = loadingPlaceholderModifier,
-                            )
+                            Placeholder { reservedHeight ->
+                                ImageLoadingContent(
+                                    reservedHeight = reservedHeight,
+                                    onImageRetry = onReload,
+                                    modifier = loadingPlaceholderModifier,
+                                )
+                            }
                         }
                     }
 
@@ -345,21 +356,23 @@ fun ImageViewer(
                         LaunchedEffect(fullUrl, localRetryKey, externalRetryKey, errorMsg) {
                             if (!hasReportedError) {
                                 hasReportedError = true
-                                debugPerfLog("image_error|url=$diagnosticUrl|retryKey=$retryKey|msg=$errorMsg")
+                                debugPerfLog { "image_error|url=$diagnosticUrl|retryKey=$retryKey|msg=$errorMsg" }
                                 onError?.invoke(fullUrl, errorMsg)
                             }
                         }
 
-                        ImageErrorContent(
-                            reservedHeight = reservedHeight,
-                            fullUrl = if (localDownload) failedImageSource(original, missing?.sourceUrl) else diagnosticUrl,
-                            errorMessage = if (localDownload) repairMessage ?: i18n("這張離線圖片無法讀取") else errorMsg,
-                            errorBgColor = errorBgColor,
-                            errorTextColor = errorTextColor,
-                            errorSubTextColor = errorSubTextColor,
-                            errorUrlColor = errorUrlColor,
-                            onReload = ::retryFailedImage,
-                        )
+                        Placeholder { reservedHeight ->
+                            ImageErrorContent(
+                                reservedHeight = reservedHeight,
+                                fullUrl = if (localDownload) failedImageSource(original, missing?.sourceUrl) else diagnosticUrl,
+                                errorMessage = if (localDownload) repairMessage ?: i18n("這張離線圖片無法讀取") else errorMsg,
+                                errorBgColor = errorBgColor,
+                                errorTextColor = errorTextColor,
+                                errorSubTextColor = errorSubTextColor,
+                                errorUrlColor = errorUrlColor,
+                                onReload = ::retryFailedImage,
+                            )
+                        }
                     }
 
                     is AsyncImagePainter.State.Success -> {
@@ -371,7 +384,7 @@ fun ImageViewer(
                         LaunchedEffect(fullUrl, localRetryKey, externalRetryKey, onSuccess) {
                             if (!hasReportedSuccess) {
                                 hasReportedSuccess = true
-                                debugPerfLog("image_success|url=$diagnosticUrl|retryKey=$retryKey")
+                                debugPerfLog { "image_success|url=$diagnosticUrl|retryKey=$retryKey" }
                                 onSuccess?.invoke(fullUrl)
                             }
                         }
@@ -423,7 +436,7 @@ private fun ImageLoadingContent(
             .padding(vertical = 1.dp),
         shape = RoundedCornerShape(14.dp),
         color = colors.creamSurface,
-        border = androidx.compose.foundation.BorderStroke(1.dp, colors.brownPrimary.copy(alpha = 0.12f)),
+        border = BorderStroke(1.dp, colors.brownPrimary.copy(alpha = 0.12f)),
     ) {
         Column(
             modifier = Modifier

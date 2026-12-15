@@ -1,13 +1,19 @@
 package me.thenano.yamibo.yamibo_app.repository.download
 
+import me.thenano.yamibo.yamibo_app.repository.thread.InFlightReads
 import me.thenano.yamibo.yamibo_app.repository.thread.readerImageUrls
+import me.thenano.yamibo.yamibo_app.repository.thread.hasReaderImageTag
 import me.thenano.yamibo.yamibo_app.repository.thread.readerImageAttribute
-import me.thenano.yamibo.yamibo_app.repository.thread.readerImages
 import com.fleeksoft.ksoup.Ksoup
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.SharingStarted
+import me.thenano.yamibo.yamibo_app.store.auth.UserStore
 import kotlinx.coroutines.flow.map
 import kotlin.uuid.Uuid
+import kotlin.concurrent.Volatile
 import no.synth.kmpzip.crypto.Crypto
 import no.synth.kmpzip.io.SeekableSource
 import no.synth.kmpzip.okio.asSource
@@ -15,17 +21,18 @@ import no.synth.kmpzip.zip.ZipEntry
 import no.synth.kmpzip.zip.ZipFile
 import no.synth.kmpzip.zip.ZipFormatException
 import me.thenano.yamibo.yamibo_app.Database
-import okio.FileSystem
 import okio.Path
-import okio.SYSTEM
 import okio.buffer
 import okio.use
+import okio.utf8Size
+import okio.ByteString.Companion.toByteString
 import okio.ByteString.Companion.encodeUtf8
 import io.github.littlesurvival.core.YamiboResult
 import io.github.littlesurvival.dto.model.ThreadSummary
 import io.github.littlesurvival.dto.page.PostImage
 import io.github.littlesurvival.dto.page.TagPage
 import io.github.littlesurvival.dto.page.ThreadPage
+import io.github.littlesurvival.dto.value.PostId
 import io.github.littlesurvival.dto.value.TagId
 import io.github.littlesurvival.dto.value.ThreadId
 import io.github.littlesurvival.dto.value.UserId
@@ -43,12 +50,13 @@ import me.thenano.yamibo.yamibo_app.repository.RssSearchSubscriptionRepository
 import me.thenano.yamibo.yamibo_app.repository.TagRepository
 import me.thenano.yamibo.yamibo_app.repository.ThreadRepository
 import me.thenano.yamibo.yamibo_app.repository.thread.isValidThreadPage
+import me.thenano.yamibo.yamibo_app.store.settings.SettingsStore
 import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
 
 class DownloadRepositoryImpl(
-    private val threadRepository: ThreadRepository,
-    private val tagRepository: TagRepository? = null,
-    private val rssRepository: RssSearchSubscriptionRepository? = null,
+    threadRepository: ThreadRepository,
+    tagRepository: TagRepository? = null,
+    rssRepository: RssSearchSubscriptionRepository? = null,
     storageProvider: DownloadStorageProvider,
     private val imageFetcher: DownloadImageFetcher,
     private val cacheDirectory: Path,
@@ -61,17 +69,48 @@ class DownloadRepositoryImpl(
         prettyPrint = true
     },
     private val accessRevision: () -> Long = { 0L },
+    settingsStore: SettingsStore? = null,
 ) : DownloadRepository {
+    @Volatile internal var sources = DownloadSources(threadRepository, tagRepository, rssRepository)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val library = OfflineLibrary(storageProvider, database, cacheDirectory, json, accountId)
+    private val deviceKeys = storageProvider.libraryKeys
+    private fun readIndexKey() = deviceKeys.read(DEVICE_INDEX_SLOT)?.toByteString()
+    private val storedIndexKey = lazy { readIndexKey() }
+    private val indexKey by lazy {
+        // Another scene may have created the key since a speculative read found an empty slot.
+        val existing = if (storedIndexKey.isInitialized()) storedIndexKey.value ?: readIndexKey() else storedIndexKey.value
+        existing ?: deviceKeys.generate().also { deviceKeys.write(DEVICE_INDEX_SLOT, it) }.toByteString()
+    }
+    private val cachedTag = MutableStateFlow<Pair<Int, Long>?>(null)
+    private fun tag(owner: Int): Long {
+        cachedTag.value?.takeIf { it.first == owner }?.let { return it.second }
+        val hash = "download-index-v1/$owner".encodeUtf8().hmacSha256(indexKey)
+        val result = okio.Buffer().write(hash).readLong() or Long.MIN_VALUE
+        cachedTag.value = owner to result
+        return result
+    }
+
+    private val migratedIndex by lazy {
+        readerIndex.transaction {
+            readerIndex.pendingDownloadOwners().executeAsList().forEach { old ->
+                readerIndex.replaceDownloadOwner(tag = tag(old.toInt()).toString(), previous = old.toString())
+            }
+        }
+    }
+    private fun indexOwner(owner: Int): Long {
+        migratedIndex
+        return tag(owner)
+    }
+    private val library = OfflineLibrary(storageProvider, database, cacheDirectory, json, accountId, ::indexOwner, accessRevision)
     private val storageProvider = library
+    private val quota = DownloadQuotaLedger(settingsStore)
     // Readers can continue using the committed version while an image download is staged.
     private val libraryMutation = Mutex()
-    private val workerMutex = Mutex()
+    private val drainRequests = Channel<Unit>(Channel.CONFLATED)
     private val taskMutex = Mutex()
     private val removalMutex = Mutex()
     private val queueWriteMutex = Mutex()
-    private var savedQueue: Pair<String?, List<DownloadQueueEntry>>? = null
+    @Volatile private var savedQueue: Pair<String?, List<DownloadQueueEntry>>? = null
     private val activeTasks = mutableMapOf<DownloadTaskKey, Job>()
     private val imageRepairs = mutableMapOf<Triple<Int, MissingThreadImage, Long>, Deferred<Result<String>>>()
     // Keep only recently resolved legacy SAF handles. A shelf mutation invalidates all of them.
@@ -94,21 +133,40 @@ class DownloadRepositoryImpl(
     private val tagMangaTasks = mutableMapOf<Pair<Int, TagMangaChapterDownloadKey>, TagMangaTaskInfo>()
     private val rssMangaTasks = mutableMapOf<Pair<Int, RssMangaChapterDownloadKey>, RssMangaTaskInfo>()
     private val _queue = MutableStateFlow<List<DownloadQueueEntry>>(emptyList())
-    override val queue: StateFlow<List<DownloadQueueEntry>> = _queue
+    // One account observer serves all screens, the worker and the foreground service.
+    override val queue: StateFlow<List<DownloadQueueEntry>> =
+        combine(_queue, UserStore.accountRevisions.map { currentAccount() }) { entries, owner ->
+            if (entries.all { it.visibleTo(owner) }) entries else entries.filter { it.visibleTo(owner) }
+        }.stateIn(scope, SharingStarted.Eagerly, emptyList())
+    override val dailyQuota = quota.state
     private val initialized = CompletableDeferred<Unit>()
-    private var paused = false
+    @Volatile private var paused = false
 
     private inline fun <T> downloadResult(operation: String, block: () -> T): Result<T> =
         try {
             Result.success(block())
         } catch (error: CancellationException) {
             throw error
+        } catch (limit: DownloadQuotaExceededException) {
+            Result.failure(limit)
         } catch (error: Throwable) {
             Logger.e(TAG, "$operation failed", error)
             Result.failure(error)
         }
 
     init {
+        // The service must observe the same published, account-filtered queue that triggered it.
+        if (backgroundController !== DownloadBackgroundController.None) scope.launch {
+            queue.collect { entries ->
+                downloadResult("backgroundController") { backgroundController.onQueueChanged(entries) }
+            }
+        }
+        scope.launch {
+            initialized.await()
+            for (request in drainRequests) {
+                downloadResult("drainQueue") { processQueuedTasks() }
+            }
+        }
         scope.launch {
             try {
                 if (!storageProvider.isReady()) return@launch
@@ -126,6 +184,62 @@ class DownloadRepositoryImpl(
         }
     }
 
+    private suspend fun <T> transfer(block: suspend (String, Int) -> T): T = withContext(Dispatchers.IO) {
+        initialized.await()
+        val account = downloadAccount()
+        require(account.id > 0) { "請先登入" }
+        val storage = checkNotNull(account.storage) { "尚未選擇備份資料夾" }
+        withContext(account) {
+            libraryMutation.withLock {
+                activeOwner()
+                block(storage, account.id).also { activeOwner() }
+            }
+        }
+    }
+
+    // Only an explicit move upgrades flat CBZ/loose downloads, using the same
+    // verified migration as download management. Unattributed files stay where they are.
+    private suspend fun prepareTransfer(storage: String, owner: Int) {
+        val old = library.legacy
+        val items = buildList {
+            addAll(old.listManifests())
+            addAll(old.listTagMangaManifests())
+            addAll(old.listRssMangaManifests())
+        }
+            .filter { it.owner == owner }.distinctBy { it.key }
+        for (item in items) {
+            currentCoroutineContext().ensureActive()
+            contentMutex.withLock {
+                activeOwner()
+                migrateItem(storage, owner, item, removeCorrupt = false)
+            }
+        }
+    }
+
+    override suspend fun exportDownloadLibrary(): DownloadLibraryExport = transfer { storage, owner ->
+        prepareTransfer(storage, owner)
+        val code = library.recoveryCode(storage, owner)
+        val id = library.libraryId(storage, owner)
+        DownloadLibraryExport(storageProvider.getLibraryLocation()?.let { "$it/$id" }, code)
+    }
+
+    override suspend fun copyDownloadLibrary(folder: String): Int = transfer { storage, owner ->
+        prepareTransfer(storage, owner)
+        library.exportLibrary(storage, owner, folder)
+    }
+
+    override suspend fun importDownloadLibrary(folder: String, recoveryCode: String): Int = transfer { storage, owner ->
+        contentMutex.withLock {
+            beginCatalogChange()
+            library.importLibrary(storage, owner, folder, recoveryCode).also {
+                queueCatalogScope = null
+                imageRevision.update { it + 1 }
+            }
+        }
+    }
+
+    override suspend fun refreshDailyQuota() = quota.refresh()
+
     override suspend fun isStorageReady(): Boolean =
         storageProvider.isReady()
 
@@ -134,7 +248,7 @@ class DownloadRepositoryImpl(
         return withContext(Dispatchers.IO) {
             val downloaded = getDownloadedContentSummary().totalItems
             val owner = accountId()
-            val entries = queue.value.filter { it.owner == null || it.owner == owner }
+            val entries = _queue.value.filter { it.visibleTo(owner) }
             DownloadQueueSummary(
                 queued = entries.count { it.status == DownloadStatus.Queued },
                 downloading = entries.count { it.status == DownloadStatus.Downloading },
@@ -154,6 +268,7 @@ class DownloadRepositoryImpl(
             val storageKey = storageProvider.getStorageKey()
             if (storageKey != null) ensureStorageReady()
             contentMutex.withLock {
+                if (forceRefresh) library.invalidate()
                 val catalog = catalogLocked(storageKey, forceRefresh)
                 val owner = accountId()
                 check(catalog.owner == owner) { "下載帳號已切換" }
@@ -172,7 +287,7 @@ class DownloadRepositoryImpl(
                 if (queueCatalogScope != scope || forceRefresh) {
                     reconcileStoredQueue(visibleGroups, owner)
                     queueCatalogScope = scope
-                    if (queue.value.any { it.visibleTo(owner) && it.status == DownloadStatus.Queued }) drainQueue()
+                    if (_queue.value.any { it.visibleTo(owner) && it.status == DownloadStatus.Queued }) drainQueue()
                 }
                 mergeDownloadedThreads(visibleGroups)
             }
@@ -181,11 +296,14 @@ class DownloadRepositoryImpl(
 
     private var queueCatalogScope: Pair<String?, Int>? = null
 
-    private fun DownloadQueueEntry.visibleTo(account: Int?) = owner == null || owner == account
+    private fun DownloadQueueEntry.visibleTo(account: Int?) =
+        if (accountTag != null) accountTag == tag(account ?: accountId()) else owner == null || owner == account
+
+    private fun DownloadQueueEntry.portable() = owner?.let { copy(owner = null, accountTag = tag(it)) } ?: this
 
     private fun queueEntry(key: DownloadTaskKey, account: Int? = null): DownloadQueueEntry? {
         val owner = account ?: accountId()
-        return queue.value.firstOrNull { it.key == key && it.visibleTo(owner) }
+        return _queue.value.firstOrNull { it.key == key && it.visibleTo(owner) }
     }
 
     /** Called under contentMutex when the download manager explicitly loads its inventory. */
@@ -205,7 +323,7 @@ class DownloadRepositoryImpl(
             }
         }.associateBy { it.key }
         reconcileRepairedQueue { entry ->
-            stored[entry.key]?.takeIf { it.status == DownloadStatus.Downloaded && (entry.owner == null || it.owner == entry.owner) }
+            stored[entry.key]?.takeIf { it.status == DownloadStatus.Downloaded && entry.visibleTo(it.owner) }
                 ?.progressCurrent
         }
         _queue.update { current ->
@@ -218,28 +336,45 @@ class DownloadRepositoryImpl(
                     stored.getValue(entry.key) else entry
             }
             val keys = updated.mapTo(hashSetOf()) { it.key }
-            (otherAccounts + updated + stored.values.filterNot { it.key in keys }).sortedBy { it.key.stableId }
+            buildList {
+                addAll(otherAccounts)
+                addAll(updated)
+                stored.values.filterNotTo(this) { it.key in keys }
+            }.sortedBy { it.key.stableId }
         }
     }
 
-    private data class DownloadedContentCatalog(val storageKey: String?, val groups: List<DownloadedContentGroup>, val owner: Int)
+    private data class DownloadedContentCatalog(val storageKey: String?, val groups: List<DownloadedContentGroup>, val owner: Int, val revision: Long)
 
     private suspend fun catalogLocked(storageKey: String?, refresh: Boolean = false): DownloadedContentCatalog {
         val owner = accountId()
-        val repair = storageKey != null && (!readerIndex.inventoryReady(storageKey, owner.toLong()).executeAsOne() ||
-            readerIndex.dirtyLibraryThreads(storageKey, owner.toLong()).executeAsList().isNotEmpty())
+        val repair = storageKey != null && (!readerIndex.inventoryReady(storageKey, indexOwner(owner)).executeAsOne() ||
+            readerIndex.dirtyLibraryThreads(storageKey, indexOwner(owner)).executeAsList().isNotEmpty())
         if (!refresh && !repair) {
-            contentCatalog?.takeIf { it.storageKey == storageKey && it.owner == owner }?.let { return it }
-            val cached = storageKey?.let { DownloadCatalogIndex(cacheDirectory, "library3/$owner/$it").read(::applyCatalogEdits) }
-            if (cached != null) return DownloadedContentCatalog(storageKey, cached, owner).also { contentCatalog = it }
+            contentCatalog?.takeIf { it.storageKey == storageKey && it.owner == owner && it.revision == accessRevision() }?.let { return it }
+            val cached = storageKey?.let { DownloadCatalogIndex(cacheDirectory, "library4/${tag(owner)}/$it").read(::applyCatalogEdits) }
+            if (cached != null) {
+                val allowed = library.authorizedKeys(storageKey, owner)
+                val indexed = cached.flatMap { it.items }.filterNot { it.needsMigration }.mapTo(hashSetOf()) { it.key }
+                if (indexed == allowed) {
+                    val groups = cached.map { group ->
+                        group.copy(items = group.items.map { if (it.accountScoped) it.copy(owner = owner) else it })
+                    }
+                    return DownloadedContentCatalog(storageKey, groups, owner, accessRevision()).also { contentCatalog = it }
+                }
+            }
         }
         if (storageKey != null && (refresh || repair)) library.reconcile(storageKey, owner, collect = false)
         val shared = storageKey?.let { library.inventory(it, owner) }.orEmpty()
         val legacy = library.legacy
-        val threads = legacy.listManifests()
-        val tags = legacy.listTagMangaManifests()
-        val feeds = legacy.listRssMangaManifests()
-        val legacyKeys = (threads + tags + feeds).filter { it.owner == null || it.owner == owner }.mapTo(hashSetOf()) { it.key }
+        val threads = legacy.listManifests().filter { it.owner == null || it.owner == owner }
+        val tags = legacy.listTagMangaManifests().filter { it.owner == null || it.owner == owner }
+        val feeds = legacy.listRssMangaManifests().filter { it.owner == null || it.owner == owner }
+        val legacyKeys = buildList {
+            addAll(threads)
+            addAll(tags)
+            addAll(feeds)
+        }.filter { it.owner == null || it.owner == owner }.mapTo(hashSetOf()) { it.key }
         val groups = buildContentGroups(
             (shared.filterIsInstance<ThreadPageDownloadManifest>() + threads).distinctBy { (it.owner ?: owner) to it.key },
             (shared.filterIsInstance<TagMangaChapterManifest>() + tags).distinctBy { (it.owner ?: owner) to it.key },
@@ -249,15 +384,15 @@ class DownloadRepositoryImpl(
         }
         check(storageProvider.getStorageKey() == storageKey) { "儲存資料夾已變更" }
         check(accountId() == owner) { "下載帳號已切換" }
-        if (storageKey != null) DownloadCatalogIndex(cacheDirectory, "library3/$owner/$storageKey").commit(groups)
-        return DownloadedContentCatalog(storageKey, groups, owner).also { contentCatalog = it }
+        if (storageKey != null) DownloadCatalogIndex(cacheDirectory, "library4/${tag(owner)}/$storageKey").commit(groups)
+        return DownloadedContentCatalog(storageKey, groups, owner, accessRevision()).also { contentCatalog = it }
     }
 
     /** Invalidate the persistent snapshot before mutating user storage. A crash rebuilds it. */
     private suspend fun beginCatalogChange(): DownloadedContentCatalog {
         val storage = checkNotNull(storageProvider.getStorageKey())
         val catalog = catalogLocked(storage)
-        DownloadCatalogIndex(cacheDirectory, "library3/${catalog.owner}/$storage").begin()
+        DownloadCatalogIndex(cacheDirectory, "library4/${tag(catalog.owner)}/$storage").begin()
         looseImagePaths.clear()
         contentCatalog = null
         return catalog
@@ -277,12 +412,12 @@ class DownloadRepositoryImpl(
         val edit = CatalogEdit(removed + updated.map { it.key }, replacements, migrated)
         val groups = applyCatalogEdits(catalog.groups, listOf(edit))
         val storage = checkNotNull(catalog.storageKey)
-        DownloadCatalogIndex(cacheDirectory, "library3/${catalog.owner}/$storage").commit(groups, edit)
-        contentCatalog = DownloadedContentCatalog(storage, groups, catalog.owner)
+        DownloadCatalogIndex(cacheDirectory, "library4/${tag(catalog.owner)}/$storage").commit(groups, edit)
+        contentCatalog = DownloadedContentCatalog(storage, groups, catalog.owner, catalog.revision)
 
         val repaired = updated.filter { it.missingImageCount == 0 }.associateBy { it.key }
         if (repaired.isNotEmpty()) reconcileRepairedQueue { entry ->
-            repaired[entry.key]?.takeIf { entry.owner == null || it.owner == entry.owner }?.images?.size
+            repaired[entry.key]?.takeIf { entry.visibleTo(it.owner) }?.images?.size
         }
     }
 
@@ -291,7 +426,7 @@ class DownloadRepositoryImpl(
             if (entry.status == DownloadStatus.Failed && !entry.refreshSource && entry.progressCurrent < entry.progressTotal)
                 completedCount(entry) else null
 
-        if (queue.value.none { repairedCount(it) != null }) return
+        if (_queue.value.none { repairedCount(it) != null }) return
         _queue.update { entries ->
             entries.map { entry ->
                 val count = repairedCount(entry)
@@ -356,7 +491,7 @@ class DownloadRepositoryImpl(
                             downloadedAt = manifest.downloadedAt,
                             imageCount = if (manifest.shared) manifest.images.distinctBy { it.digest }.size else manifest.images.size,
                             missingImageCount = manifest.missingImageCount,
-                            owner = manifest.owner,
+                            owner = manifest.owner, accountScoped = manifest.owner != null,
                             imageBytes = (if (manifest.shared) manifest.images.distinctBy { it.digest } else manifest.images).sumOf { it.bytes },
                         )
                     },
@@ -386,7 +521,7 @@ class DownloadRepositoryImpl(
                             downloadedAt = manifest.downloadedAt,
                             imageCount = if (manifest.shared) manifest.images.distinctBy { it.digest }.size else manifest.images.size,
                             missingImageCount = manifest.missingImageCount,
-                            owner = manifest.owner,
+                            owner = manifest.owner, accountScoped = manifest.owner != null,
                             imageBytes = (if (manifest.shared) manifest.images.distinctBy { it.digest } else manifest.images).sumOf { it.bytes },
                         )
                     },
@@ -414,7 +549,7 @@ class DownloadRepositoryImpl(
                             downloadedAt = manifest.downloadedAt,
                             imageCount = if (manifest.shared) manifest.images.distinctBy { it.digest }.size else manifest.images.size,
                             missingImageCount = manifest.missingImageCount,
-                            owner = manifest.owner,
+                            owner = manifest.owner, accountScoped = manifest.owner != null,
                             imageBytes = (if (manifest.shared) manifest.images.distinctBy { it.digest } else manifest.images).sumOf { it.bytes },
                         )
                     },
@@ -422,7 +557,11 @@ class DownloadRepositoryImpl(
                     filterLabel = "標籤漫畫",
                 )
             }
-        return (threadGroups + tagGroups + rssGroups).sortedWith(compareBy<DownloadedContentGroup> { it.type.name }.thenBy { it.title })
+        return buildList {
+            addAll(threadGroups)
+            addAll(tagGroups)
+            addAll(rssGroups)
+        }.sortedWith(compareBy<DownloadedContentGroup> { it.type.name }.thenBy { it.title })
     }
 
     private fun downloadedContentGroup(
@@ -469,6 +608,12 @@ class DownloadRepositoryImpl(
 
     private class DownloadScopeChanged : IllegalStateException("下載帳號或儲存資料夾已變更")
 
+    private fun currentAccount(): Int {
+        val owner = accountId()
+        if (_queue.value.any { it.status == DownloadStatus.Queued && it.visibleTo(owner) }) drainQueue()
+        return owner
+    }
+
     private suspend fun downloadAccount(owner: Int = accountId()): DownloadAccount {
         val revision = accessRevision()
         val storage = storageProvider.getStorageKey()
@@ -487,23 +632,30 @@ class DownloadRepositoryImpl(
     }
 
     private data class PageRequest(val storage: String?, val owner: Int, val revision: Long, val page: ThreadPageDownloadKey)
-    private val pendingPages = me.thenano.yamibo.yamibo_app.repository.thread.InFlightReads<PageRequest, YamiboResult<ThreadPage>>()
+    private val pendingPages = InFlightReads<PageRequest, YamiboResult<ThreadPage>>()
     private suspend fun fetchDownloadPage(key: ThreadPageDownloadKey): YamiboResult<ThreadPage> {
         val task = currentCoroutineContext()[DownloadAccount] ?: downloadAccount()
         val request = PageRequest(task.storage, activeOwner(), task.revision, key)
-        return pendingPages.read(request) { threadRepository.fetchThread(ThreadId(key.tid), key.authorId?.let(::UserId), page = key.page) }
+        return pendingPages.read(request) {
+            quota.requireAvailable()
+            val result = sources.threads.fetchThread(ThreadId(key.tid), key.authorId?.let(::UserId), page = key.page)
+            if (result is YamiboResult.Success) {
+                quota.charge(result.value.posts.sumOf { it.contentHtml.utf8Size() })
+            }
+            result
+        }.also { activeOwner() }
     }
 
-    private val pendingImages = me.thenano.yamibo.yamibo_app.repository.thread.InFlightReads<String, ByteArray>()
+    private val pendingImages = InFlightReads<String, ByteArray>()
     private val readerIndex = database.readerDownloadQueries
 
     override suspend fun chapterAvailability(chapters: List<ThreadSummary>): Map<ThreadId, Boolean> = withContext(Dispatchers.IO) {
         val storage = storageProvider.getStorageKey() ?: return@withContext emptyMap()
         val owner = activeOwner()
         val ids = chapters.map { it.tid.value.toLong() }
-        val indexed = ids.chunked(400).flatMap { readerIndex.availableTids(storage, owner.toLong(), it).executeAsList() }.toHashSet()
+        val indexed = ids.chunked(400).flatMap { readerIndex.availableTids(storage, indexOwner(owner), it).executeAsList() }.toHashSet()
         val missing = ids.filterNot { it in indexed }.toHashSet()
-        val legacyKeys = if (missing.isEmpty()) emptySet() else getDownloadedContentGroups().asSequence()
+        val legacyKeys = if (missing.isEmpty()) emptySet() else downloadResult("chapterInventory") { getDownloadedContentGroups() }.getOrNull().orEmpty().asSequence()
             .flatMap { it.items.asSequence() }.flatMap { it.sourceKeys.asSequence() }
             .map { it.pageKey.tid.toLong() }.filter { it in missing }.toSet()
         buildMap {
@@ -521,9 +673,14 @@ class DownloadRepositoryImpl(
                 for (number in 1..(page.pageNav?.totalPages ?: 1)) {
                     val local = if (number == 1) page else getDownloadedPage(sourceKey.copy(page = number))
                     if (local == null) { complete = false; break }
-                    val images = local.readerImages(author)
-                    if (images.isNotEmpty()) hasImages = true
-                    if (images.any { MissingThreadImage.isReaderUri(it.url) }) { complete = false; break }
+                    for (url in local.readerImageUrls(author)) {
+                        hasImages = true
+                        if (MissingThreadImage.isReaderUri(url)) {
+                            complete = false
+                            break
+                        }
+                    }
+                    if (!complete) break
                 }
                 put(chapter.tid, complete && hasImages)
             }
@@ -532,19 +689,35 @@ class DownloadRepositoryImpl(
 
     override suspend fun listedReaderPages(tid: ThreadId, author: UserId?): List<Int> = contentMutex.withLock {
         val storage = storageProvider.getStorageKey() ?: return@withLock emptyList()
-        val catalog = contentCatalog?.takeIf { it.storageKey == storage && it.owner == accountId() }
+        val catalog = contentCatalog?.takeIf { it.storageKey == storage && it.owner == accountId() && it.revision == accessRevision() }
         val groupId = "thread_${tid.value}_author_${author?.value ?: "all"}"
         catalog?.groups?.firstOrNull { it.id == groupId }?.items.orEmpty()
             .mapNotNull { (it.key as? ThreadPageDownloadKey)?.page }
     }
 
-    override suspend fun downloadedPageForPost(tid: ThreadId, author: UserId?, pid: io.github.littlesurvival.dto.value.PostId) =
+    override suspend fun downloadedPageForPost(tid: ThreadId, author: UserId?, pid: PostId) =
         withContext(Dispatchers.IO) {
             storageProvider.getStorageKey()?.let { storage ->
-                library.pageForPost(storage, accountId(), tid.value, author?.value, pid.value) ?: readerIndex.pageForPid(storage, accountId().toLong(), tid.value.toLong(), author?.value?.toLong() ?: 0L,
+                library.pageForPost(storage, accountId(), tid.value, author?.value, pid.value) ?: readerIndex.pageForPid(storage, indexOwner(accountId()), tid.value.toLong(), author?.value?.toLong() ?: 0L,
                     pid.value.toLong()).executeAsOneOrNull()?.toInt()
             }
         }
+
+    suspend fun preloadStoredIndexKey(hasOfflineLibrary: () -> Boolean = storageProvider::hasOfflineLibrary) {
+        withContext(Dispatchers.IO) {
+            downloadResult("preloadStoredIndexKey") {
+                if (hasOfflineLibrary()) storedIndexKey.value
+            }
+        }
+    }
+
+    suspend fun prepareOfflineReader() {
+        withContext(Dispatchers.IO) {
+            downloadResult("prepareOfflineReader") {
+                storageProvider.getStorageKey()?.let { library.libraryId(it, accountId()) }
+            }
+        }
+    }
 
     override suspend fun getDownloadedPage(key: ThreadPageDownloadKey): ThreadPage? {
         if (!storageProvider.mayHaveDownloads) return null
@@ -569,13 +742,13 @@ class DownloadRepositoryImpl(
                 page(key, bytes, manifest)?.let { return@withLock it }
             }
             // A chapter qualifies only when its source page, scope and published generation match.
-            val candidates = readerIndex.pageCopies(storage, owner.toLong(), key.tid.toLong(),
+            val candidates = readerIndex.pageCopies(storage, indexOwner(owner), key.tid.toLong(),
                 key.authorId?.toLong() ?: 0L, key.page.toLong()).executeAsList()
-            for (candidate in candidates) {
-                val source = json.decodeFromString<DownloadTaskKey>(candidate.taskKey)
+            for ((taskKey, generation) in candidates) {
+                val source = json.decodeFromString<DownloadTaskKey>(taskKey)
                 if (source == key) continue
                 val manifest = readManifest(source) ?: continue
-                if (manifest.owner != owner || manifest.archiveId != candidate.generation) continue
+                if (manifest.owner != owner || manifest.archiveId != generation) continue
                 val bytes = storageProvider.readThreadPage(source) ?: continue
                 page(source, bytes, manifest)?.let { return@withLock it }
             }
@@ -596,7 +769,7 @@ class DownloadRepositoryImpl(
 
     private suspend fun originalForReader(key: ThreadPageDownloadKey): ThreadPage? =
         storedReaderPage(key, localImages = false)
-            ?: threadRepository.getCachedThread(ThreadId(key.tid), key.authorId?.let(::UserId), key.page)
+            ?: sources.threads.getCachedThread(ThreadId(key.tid), key.authorId?.let(::UserId), key.page)
 
     private suspend fun pageForDownload(entry: DownloadQueueEntry, key: ThreadPageDownloadKey): ThreadPage? {
         // A failed refresh can leave the previous generation on disk. Retry the newer source.
@@ -634,7 +807,7 @@ class DownloadRepositoryImpl(
 
     private suspend fun resolveArchiveMember(storage: String, ref: ArchivedImage): Pair<DownloadManifest, DownloadedImage>? {
         val owner = accountId()
-        check(ref.owner == null || ref.owner == owner) { "下載項目屬於其他帳號" }
+        check(ref.matches(owner)) { "下載項目屬於其他帳號" }
         val item = readManifest(ref.key)
         if (item != null && (item.owner == null || item.owner == owner)) {
             item.images.find { it.sourceUrl.encodeUtf8().sha256().hex() == ref.sourceId }?.let { return item to it }
@@ -683,7 +856,9 @@ class DownloadRepositoryImpl(
                 try {
                     downloadResult("retryImage key=${image.key.stableId}") { libraryMutation.withLock { repairImage(image, failedLocalUri) } }
                 } finally {
-                    withContext(NonCancellable) { taskMutex.withLock { imageRepairs.remove(identity) } }
+                    withContext(NonCancellable) {
+                        taskMutex.withLock { imageRepairs.keys.remove(identity) }
+                    }
                 }
             }.also { repair ->
                 imageRepairs[identity] = repair
@@ -724,7 +899,7 @@ class DownloadRepositoryImpl(
         }
         activeOwner()
         val bytes = if (removedCorrupt || failedLocalUri != null) imageFetcher.fetch(image.sourceUrl)
-            else downloadedOrFetch(image.sourceUrl)
+            else downloadedOrFetch(image.sourceUrl, null)
         activeOwner()
         return contentMutex.withLock {
             val manifest = checkNotNull(currentManifest(recover = true))
@@ -765,10 +940,8 @@ class DownloadRepositoryImpl(
         val generation = Uuid.random().toString()
         val source = storageProvider.openArchive(key, generation)
         val entries = if (source == null) emptyMap() else try {
-            val zip = ZipFile(source)
-            try { zip.entries.associate { it.name to it.size } } finally { zip.close() }
+            source.openZip().use { zip -> zip.entries.associate { it.name to it.size } }
         } catch (error: Exception) {
-            source.close()
             if (error is CancellationException) throw error
             Logger.w(TAG, "Cannot index damaged archive for ${key.stableId}", error)
             emptyMap()
@@ -878,6 +1051,7 @@ class DownloadRepositoryImpl(
 
     private suspend fun enqueueResult(operation: String, block: suspend () -> Unit): Result<Unit> =
         downloadResult(operation) {
+            quota.requireAvailable()
             val context = downloadAccount()
             withContext(context) { block() }
         }
@@ -911,7 +1085,7 @@ class DownloadRepositoryImpl(
         initialized.await()
         ensureStorageReady()
         val firstKey = ThreadPageDownloadKey(tid.value, 1, authorId?.value)
-        val first = originalForReader(firstKey) ?: when (val result = threadRepository.fetchThread(tid, authorId, page = 1)) {
+        val first = originalForReader(firstKey) ?: when (val result = fetchDownloadPage(firstKey)) {
             is YamiboResult.Success -> result.value
             else -> error(result.message())
         }
@@ -960,7 +1134,7 @@ class DownloadRepositoryImpl(
     override suspend fun enqueueTagMangaAllPages(tagId: TagId, tagName: String): Result<Unit> = enqueueResult("enqueueTagMangaAllPages tagId=${tagId.value}") {
         initialized.await()
         ensureStorageReady()
-        val repository = tagRepository ?: error("TagRepository is required for tag manga downloads")
+        val repository = sources.tags ?: error("TagRepository is required for tag manga downloads")
         val first = when (val result = repository.fetchTagPage(tagId, 1)) {
             is YamiboResult.Success -> result.value
             else -> error(result.message())
@@ -969,6 +1143,7 @@ class DownloadRepositoryImpl(
         drainQueue()
         val totalPages = first.pageNav?.totalPages ?: 1
         for (page in 2..totalPages) {
+            quota.requireAvailable()
             when (val result = repository.fetchTagPage(tagId, page)) {
                 is YamiboResult.Success -> {
                     queueTagMangaPage(tagId, tagName, result.value, page)
@@ -1011,13 +1186,14 @@ class DownloadRepositoryImpl(
     override suspend fun enqueueRssMangaAllPages(subscriptionId: Long, title: String, query: String): Result<Unit> = enqueueResult("enqueueRssMangaAllPages subscriptionId=$subscriptionId") {
         initialized.await()
         ensureStorageReady()
-        val repository = rssRepository ?: error("RssSearchSubscriptionRepository is required for RSS manga downloads")
+        val repository = sources.rss ?: error("RssSearchSubscriptionRepository is required for RSS manga downloads")
         val first = repository.getCatalogPage(subscriptionId, 1)
             ?: error("RSS 目錄無法載入")
         queueRssMangaPage(subscriptionId, title, query, first.tagPage, 1)
         drainQueue()
         val totalPages = first.tagPage.pageNav?.totalPages ?: 1
         for (page in 2..totalPages) {
+            quota.requireAvailable()
             val catalogPage = repository.getCatalogPage(subscriptionId, page)
                 ?: error("RSS 第 $page 頁無法載入")
             queueRssMangaPage(subscriptionId, title, query, catalogPage.tagPage, page)
@@ -1036,9 +1212,8 @@ class DownloadRepositoryImpl(
                         upsert(DownloadQueueEntry(key, title, DownloadStatus.Downloading, stage = DownloadStage.Preparing, updatedAt = currentTimeMillis()))
                         persistPage(key, title, result.value)
                         upsert(DownloadQueueEntry(key, title, DownloadStatus.Downloaded, updatedAt = currentTimeMillis()))
-                    } catch (e: CancellationException) {
-                        throw e
                     } catch (e: Exception) {
+                        if (e is CancellationException) throw e
                         Logger.e(TAG, "refreshPage failed key=${key.stableId}", e)
                         upsert(DownloadQueueEntry(key, title, DownloadStatus.Failed).failed(e))
                         return@task YamiboResult.Failure(e.message ?: "下載內容寫入失敗", e)
@@ -1069,9 +1244,8 @@ class DownloadRepositoryImpl(
                 val queueTitle = tagMangaQueueTitle(tagName, title)
                 upsert(DownloadQueueEntry(key, queueTitle, DownloadStatus.Downloaded, images.size, images.size, updatedAt = currentTimeMillis()))
                 YamiboResult.Success(images)
-            } catch (e: CancellationException) {
-                throw e
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 Logger.e(TAG, "refreshTagMangaChapter failed key=${key.stableId}", e)
                 upsert(DownloadQueueEntry(key, tagMangaQueueTitle(tagName, title), DownloadStatus.Failed).failed(e))
                 YamiboResult.Failure(e.message ?: "下載內容寫入失敗", e)
@@ -1097,9 +1271,8 @@ class DownloadRepositoryImpl(
                 val images = persistRssMangaChapter(key, subscriptionTitle, subscriptionQuery, title, page, result.value)
                 upsert(DownloadQueueEntry(key, queueTitle, DownloadStatus.Downloaded, images.size, images.size, updatedAt = currentTimeMillis()))
                 YamiboResult.Success(images)
-            } catch (e: CancellationException) {
-                throw e
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 Logger.e(TAG, "refreshRssMangaChapter failed key=${key.stableId}", e)
                 upsert(DownloadQueueEntry(key, rssMangaQueueTitle(subscriptionTitle, title), DownloadStatus.Failed).failed(e))
                 YamiboResult.Failure(e.message ?: "下載內容寫入失敗", e)
@@ -1148,7 +1321,7 @@ class DownloadRepositoryImpl(
             withStoppedTasks(matches) {
                 libraryMutation.withLock { contentMutex.withLock {
                     val storage = checkNotNull(storageProvider.getStorageKey())
-                    val keys = storageProvider.groupKeys(storage, group) + queue.value.filter { it.visibleTo(accountId()) }.map { it.key }.filter(matches)
+                    val keys = storageProvider.groupKeys(storage, group) + _queue.value.filter { it.visibleTo(accountId()) }.map { it.key }.filter(matches)
                     val failures = removeLocked(keys, false) {}
                     failures.values.firstOrNull()?.let { throw it }
                 } }
@@ -1171,7 +1344,7 @@ class DownloadRepositoryImpl(
         ensureStorageReady()
         val catalog = if (tasksOnly) null else beginCatalogChange()
         val failures = if (catalog == null) {
-            queue.value.filter { it.key in keys && it.visibleTo(accountId()) && it.status !in setOf(DownloadStatus.Queued, DownloadStatus.Downloading, DownloadStatus.Paused, DownloadStatus.Failed) }
+            _queue.value.filter { it.key in keys && it.visibleTo(accountId()) && it.status !in setOf(DownloadStatus.Queued, DownloadStatus.Downloading, DownloadStatus.Paused, DownloadStatus.Failed) }
                 .associate { it.key to IllegalStateException("任務已完成，請在下載內容管理中刪除") }
         } else {
             val errors = storageProvider.deleteItems(checkNotNull(catalog.storageKey), keys, onProgress)
@@ -1201,6 +1374,8 @@ class DownloadRepositoryImpl(
             runDownloadTask(key, block = block) ?: YamiboResult.Failure("下載任務正在處理，請稍後重試")
         } catch (changed: DownloadScopeChanged) {
             YamiboResult.Failure(checkNotNull(changed.message), changed)
+        } catch (limit: DownloadQuotaExceededException) {
+            YamiboResult.Failure(checkNotNull(limit.message), limit)
         }
 
     private suspend fun <T> runDownloadTask(
@@ -1210,23 +1385,22 @@ class DownloadRepositoryImpl(
     ): T? = supervisorScope {
         val task = taskMutex.withLock {
             if (removing.any { it(key) } || activeTasks.containsKey(key) ||
-                expected != null && expected !in queue.value) return@supervisorScope null
+                expected != null && (expected !in _queue.value || !expected.visibleTo(accountId()))) return@supervisorScope null
             val owner = expected?.owner ?: accountId()
             val account = downloadAccount(owner)
+            if (expected != null && (account.storage == null || account.storage != savedQueue?.first)) {
+                throw DownloadScopeChanged()
+            }
             val previous = queueEntry(key, owner)
             async(account, start = CoroutineStart.LAZY) {
-                activeOwner()
-                val existing = readManifest(key)
-                check(existing?.owner == null || existing.owner == owner) { "下載項目屬於其他帳號" }
                 try {
+                    activeOwner()
+                    val existing = readManifest(key)
+                    activeOwner()
+                    check(existing?.owner == null || existing.owner == owner) { "下載項目屬於其他帳號" }
                     block()
                 } catch (changed: DownloadScopeChanged) {
-                    _queue.update { entries -> entries.map { entry ->
-                        if (entry.key != key || !entry.visibleTo(owner) || entry.status != DownloadStatus.Downloading) entry
-                        else previous?.takeUnless { it.status == DownloadStatus.Queued || it.status == DownloadStatus.Downloading }
-                            ?: entry.copy(status = DownloadStatus.Paused, stage = null)
-                    } }
-                    if (account.storage == storageProvider.getStorageKey()) writeQueueSnapshot()
+                    restoreInterruptedTask(account, key, previous)
                     throw changed
                 }
             }.also {
@@ -1243,13 +1417,30 @@ class DownloadRepositoryImpl(
         }
     }
 
+    private suspend fun restoreInterruptedTask(
+        account: DownloadAccount,
+        key: DownloadTaskKey,
+        previous: DownloadQueueEntry?,
+    ) {
+        taskMutex.withLock {
+            if (savedQueue?.first != account.storage) return
+            _queue.update { entries ->
+                entries.map { entry ->
+                    if (entry.key != key || !entry.visibleTo(account.id) || entry.status != DownloadStatus.Downloading) entry
+                    else previous?.takeUnless { it.isActiveDownload } ?: entry.copy(status = DownloadStatus.Paused, stage = null)
+                }
+            }
+        }
+        if (account.storage == storageProvider.getStorageKey()) writeQueueSnapshot()
+    }
+
     private suspend fun withStoppedTasks(matches: (DownloadTaskKey) -> Boolean, block: suspend () -> Unit) {
         initialized.await()
         removalMutex.withLock {
             val tasks = taskMutex.withLock {
                 removing.add(matches)
                 (activeTasks.filterKeys(matches).values + imageRepairs.filterKeys { matches(it.second.key) }.values)
-                    .also { jobs -> jobs.forEach { it.cancel() } }
+                    .onEach { it.cancel() }
             }
             try {
                 // Never join while holding the catalog/task lock: a finishing writer may need it.
@@ -1265,7 +1456,6 @@ class DownloadRepositoryImpl(
                         } }
                         removing.remove(matches)
                     }
-                    backgroundController.onQueueChanged(queue.value)
                     persistQueue()
                     drainQueue()
                 }
@@ -1278,7 +1468,7 @@ class DownloadRepositoryImpl(
         fun removed(entry: DownloadQueueEntry) = entry.visibleTo(owner) && matches(entry.key)
         queueWriteMutex.withLock {
             // Persist removal first. On failure the task remains visible and retryable.
-            saveQueue(queue.value.filterNot(::removed))
+            saveQueue(_queue.value.filterNot(::removed))
             taskMutex.withLock {
                 prefetchedPages.keys.removeAll { (account, key) -> account == owner && matches(key) }
                 tagMangaTasks.keys.removeAll { (account, key) -> account == owner && matches(key) }
@@ -1286,7 +1476,6 @@ class DownloadRepositoryImpl(
                 _queue.update { entries -> entries.filterNot(::removed) }
             }
         }
-        backgroundController.onQueueChanged(queue.value)
         persistQueue()
     }
 
@@ -1294,26 +1483,31 @@ class DownloadRepositoryImpl(
         if (storageKey == null || savedQueue?.first == storageKey) return@withLock
         val persisted = storageProvider.readQueue()
         check(storageProvider.getStorageKey() == storageKey) { "儲存資料夾已變更，請重新載入" }
-        savedQueue = storageKey to persisted
+        if (persisted.any { it.accountTag != null }) tag(accountId())
         val restored = pruneExpiredQueueEntries(persisted, currentTimeMillis()).map { entry ->
             if (entry.status == DownloadStatus.Downloading) entry.copy(status = DownloadStatus.Queued) else entry
         }.sortedBy { it.key.stableId }
-        _queue.value = restored
-        backgroundController.onQueueChanged(restored)
-        saveQueue(restored)
+        taskMutex.withLock {
+            // Pair the folder with its own entries before any worker can select a task.
+            savedQueue = storageKey to persisted
+            _queue.value = if (paused) restored.map { it.respectPause() } else restored
+        }
+        saveQueue(_queue.value)
     }
 
     private suspend fun writeQueueSnapshot(revision: Long = accessRevision()) = queueWriteMutex.withLock {
         // An unreadable tree may still contain a queue. Only replace a snapshot we have actually read.
         if (revision == accessRevision() && savedQueue?.first != null && savedQueue?.first == storageProvider.getStorageKey()) {
-            saveQueue(queue.value)
+            saveQueue(_queue.value)
         }
     }
 
     private suspend fun saveQueue(entries: List<DownloadQueueEntry>) {
-        val snapshot = storageProvider.getStorageKey() to entries
+        val storage = storageProvider.getStorageKey()
+        check(storage != null && storage == savedQueue?.first) { "儲存資料夾已變更，請重新載入" }
+        val snapshot = storage to entries.map { it.portable() }
         if (snapshot == savedQueue) return
-        storageProvider.writeQueue(entries)
+        storageProvider.writeQueue(snapshot.second)
         savedQueue = snapshot
     }
 
@@ -1349,21 +1543,40 @@ class DownloadRepositoryImpl(
             entries.map { if (it.status == DownloadStatus.Paused) it.copy(status = DownloadStatus.Queued) else it }
         }
         persistQueue()
-        scope.launch { drainQueue() }
+        drainQueue()
     }
 
     private fun drainQueue() {
-        scope.launch {
-            workerMutex.withLock {
-                while (!paused) {
-                    val next = taskMutex.withLock {
-                        val owner = accountId()
-                        queue.value.firstOrNull { entry -> entry.visibleTo(owner) && entry.status == DownloadStatus.Queued &&
-                            entry.key !in activeTasks && removing.none { it(entry.key) } }
-                    } ?: break
-                    process(next)
+        drainRequests.trySend(Unit)
+    }
+
+    /** A single consumer drains all requests, including work queued during the final scan. */
+    private suspend fun processQueuedTasks() {
+        while (!paused) {
+            val next = taskMutex.withLock {
+                val owner = accountId()
+                _queue.value.firstOrNull { entry ->
+                    entry.visibleTo(owner) && entry.status == DownloadStatus.Queued &&
+                        entry.key !in activeTasks && removing.none { it(entry.key) }
                 }
+            } ?: break
+            // A folder switch can outlive the window which submitted this queue. Never run
+            // a pending item from the old folder with the new folder's credentials.
+            val storage = storageProvider.getStorageKey()
+            if (storage == null || storage != savedQueue?.first) {
+                if (storage == null || !storageProvider.isReady()) break
+                restoreQueue(storage)
+                continue
             }
+            quota.refresh()
+            if (dailyQuota.value.exhausted) {
+                _queue.update { entries -> entries.map {
+                    if (it.status == DownloadStatus.Queued) it.copy(status = DownloadStatus.Paused) else it
+                } }
+                persistQueue()
+                break
+            }
+            process(next)
         }
     }
 
@@ -1378,7 +1591,7 @@ class DownloadRepositoryImpl(
                     is RssMangaChapterDownloadKey -> processRssMangaChapter(entry, key)
                 }
             }
-        } catch (cancelled: CancellationException) {
+        } catch (_: CancellationException) {
             currentCoroutineContext().ensureActive()
         } catch (_: DownloadScopeChanged) {
             // runDownloadTask restored the previous queue entry for this account.
@@ -1387,7 +1600,7 @@ class DownloadRepositoryImpl(
             taskMutex.withLock {
                 if (removing.none { it(entry.key) }) {
                     _queue.update { entries -> entries.map {
-                        if (it.key == entry.key && it.visibleTo(owner)) it.copy(status = DownloadStatus.Failed, stage = null, message = error.message) else it
+                        if (it.key == entry.key && it.visibleTo(owner)) it.failed(error) else it
                     } }
                 }
             }
@@ -1487,9 +1700,8 @@ class DownloadRepositoryImpl(
                     updatedAt = currentTimeMillis(),
                 )
             )
-        } catch (error: CancellationException) {
-            throw error
         } catch (error: Throwable) {
+            if (error is CancellationException) throw error
             Logger.e(TAG, "$operation persist failed key=${key.stableId}", error)
             upsert(entry.failed(error))
         }
@@ -1501,6 +1713,20 @@ class DownloadRepositoryImpl(
         is RssMangaChapterDownloadKey -> storageProvider.readRssMangaManifest(key)
     }
 
+    /** A constructed ZipFile owns its source. On a failed open, we still own it. */
+    private fun SeekableSource.openZip(): ZipFile = try {
+        ZipFile(this)
+    } catch (error: Throwable) {
+        try {
+            close()
+        } catch (closeError: Throwable) {
+            // Storage failures must abort migration, even for a malformed archive.
+            if (error !is CancellationException) throw closeError
+            error.addSuppressed(closeError)
+        }
+        throw error
+    }
+
     private suspend fun archive(storage: String, manifest: DownloadManifest): OpenArchive? {
         val key = manifest.key
         val generation = manifest.archiveId ?: return null
@@ -1510,7 +1736,7 @@ class DownloadRepositoryImpl(
             old.retire()
         }
         val source = storageProvider.openArchive(key, generation) ?: return null
-        val zip = try { ZipFile(source) } catch (error: Throwable) { source.close(); throw error }
+        val zip = source.openZip()
         if (archives.size >= 4) archives.remove(archives.keys.first())?.retire()
         val names = zip.entries.mapTo(hashSetOf()) { it.name }
         names.retainAll(manifest.images.filter { it.packed }.map { it.fileName }.toSet())
@@ -1542,9 +1768,8 @@ class DownloadRepositoryImpl(
         if (safe.none { it.packed }) return urls
         val names = try {
             archive(storage, manifest)?.names.orEmpty()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
         } catch (error: Exception) {
+            if (error is CancellationException) throw error
             Logger.w(TAG, "Image archive unavailable for ${manifest.key.stableId}", error)
             emptySet()
         }
@@ -1554,10 +1779,12 @@ class DownloadRepositoryImpl(
         return urls
     }
 
+    private fun ArchivedImage.matches(owner: Int) = if (accountTag != null) accountTag == tag(owner) else this.owner == null || this.owner == owner
+
     private fun DownloadedImage.archiveUri(storageId: String, key: DownloadTaskKey, generation: String, owner: Int? = null,
                                            legacySourceId: String? = null) =
-        ArchivedImage(storageId, key, fileName, generation, sourceUrl.encodeUtf8().sha256().hex(), owner,
-            digest.takeIf { owner != null }, legacySourceId).uri()
+        ArchivedImage(storageId, key, fileName, generation, sourceUrl.encodeUtf8().sha256().hex(), null,
+            digest.takeIf { owner != null }, legacySourceId, tag(owner ?: accountId())).uri()
 
     private suspend fun orderedUris(manifest: DownloadManifest): List<String> {
         if (manifest.owner != null && manifest.owner != accountId()) return emptyList()
@@ -1576,28 +1803,28 @@ class DownloadRepositoryImpl(
         contentMutex.withLock {
             val storage = checkNotNull(storageProvider.getStorageKey())
             check(storage.encodeUtf8().sha256().hex() == ref.storageId)
-            check(ref.owner == null || ref.owner == accountId()) { "下載項目屬於其他帳號" }
+            val owner = accountId()
+            check(ref.matches(owner)) { "下載項目屬於其他帳號" }
             if (ref.generation == "loose") {
                 looseImagePaths[uri]?.let { path ->
                     try {
                         return@withLock storageProvider.openLoose(path)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
+                    } catch (failure: Exception) {
+                        if (failure is CancellationException) throw failure
                         // SAF can replace a document independently of a download or migration.
                         looseImagePaths.remove(uri)
                     }
                 }
             }
             ref.digest?.let { digest ->
-                library.openImage(storage, checkNotNull(ref.owner), digest)?.let { return@withLock it }
+                library.openImage(storage, owner, ref.key, digest)?.let { return@withLock it }
             }
             val cached = archives[storage to ref.key]?.takeIf { it.owner == null || it.owner == accountId() }
             var member = ref.fileName
             val open = if (cached?.generation == ref.generation && member in cached.names) cached else {
                 val (saved, image) = checkNotNull(resolveArchiveMember(storage, ref)) { "下載圖片已移除" }
                 member = image.fileName
-                image.digest?.let { return@withLock checkNotNull(library.openImage(storage, checkNotNull(saved.owner), it)) { "下載的圖片檔案遺失" } }
+                image.digest?.let { return@withLock checkNotNull(library.openImage(storage, checkNotNull(saved.owner), saved.key, it)) { "下載的圖片檔案遺失" } }
                 if (!image.packed) {
                     val loose = storageProvider.looseImages(saved.key, listOf(image.fileName)).getValue(image.fileName)
                     return@withLock storageProvider.openLoose(loose)
@@ -1650,7 +1877,9 @@ class DownloadRepositoryImpl(
 
     private fun DownloadQueueEntry.failed(error: Throwable): DownloadQueueEntry {
         val missing = error as? MissingImages
-        return copy(status = DownloadStatus.Failed, stage = null, message = error.message,
+        val quotaReached = error is DownloadQuotaExceededException || missing?.cause is DownloadQuotaExceededException
+        return copy(status = if (quotaReached) DownloadStatus.Paused else DownloadStatus.Failed,
+            stage = null, message = error.message.takeUnless { quotaReached },
             progressCurrent = missing?.present ?: progressCurrent, progressTotal = missing?.total ?: progressTotal,
             refreshSource = missing?.keptComplete ?: refreshSource, updatedAt = currentTimeMillis())
     }
@@ -1672,7 +1901,8 @@ class DownloadRepositoryImpl(
             page.downloadManifest(key).copy(title = title, images = images, owner = accountId(), archiveId = generation,
                 shared = true, missingImageCount = missing)
         }
-        threadRepository.setCachedThread(ThreadId(key.tid), key.authorId?.let(::UserId), key.page, page)
+        activeOwner()
+        sources.threads.setCachedThread(ThreadId(key.tid), key.authorId?.let(::UserId), key.page, page)
     }
 
     private suspend fun persistTagMangaChapter(key: TagMangaChapterDownloadKey, tagName: String, title: String,
@@ -1690,7 +1920,7 @@ class DownloadRepositoryImpl(
 
     private suspend fun persistChapter(key: DownloadTaskKey, authorId: Int?, page: ThreadPage,
                                       manifest: (List<DownloadedImage>, List<String>, String, Int) -> DownloadManifest): List<String> {
-        val order = page.readerImages(authorId?.let(::UserId)).map { it.url }
+        val order = page.readerImageUrls(authorId?.let(::UserId)).toList()
         check(order.isNotEmpty()) { "此章節沒有可下載圖片" }
         val saved = saveContent(key, page, order) { images, missing, generation ->
             manifest(images, order, generation, missing).sharedCopy(images, accountId(), generation)
@@ -1720,43 +1950,70 @@ class DownloadRepositoryImpl(
                         try {
                             val hit = if (url in revised) null else library.knownImage(storage, owner, url)
                             Result.success(hit ?: library.storeImage(storage, owner, url,
-                                if (url in revised) imageFetcher.fetch(url).also { activeOwner() } else downloadedOrFetch(url)))
+                                if (url in revised) imageFetcher.fetchForDownload(url, quota, forceNetwork = true).also { activeOwner() }
+                                else downloadedOrFetch(url, quota)))
                         } catch (e: CancellationException) { throw e }
                         catch (e: Exception) {
-                            Logger.w(TAG, "Cannot save downloaded image", e)
+                            if (e !is DownloadQuotaExceededException) Logger.w(TAG, "Cannot save downloaded image", e)
                             Result.failure(e)
                         }
                     } }.awaitAll().forEach { result ->
-                        result.onSuccess(images::add).onFailure { if (firstFailure == null) firstFailure = it }
+                        result.onSuccess(images::add).onFailure {
+                            if (firstFailure == null || it is DownloadQuotaExceededException) firstFailure = it
+                        }
                     }
                 }
                 updateStage(key, DownloadStage.DownloadingImages, images.size, urls.size)
+                if (firstFailure is DownloadQuotaExceededException) break
             }
             val missing = urls.size - images.size
             val item = make(images, missing, Uuid.random().toString())
-            contentMutex.withLock {
-                check(owner == activeOwner() && storageProvider.getStorageKey() == storage)
-                if (missing > 0 && isCompleteCopy(storage, old)) throw MissingImages(images.size, urls.size, true, checkNotNull(firstFailure))
-                val catalog = beginCatalogChange()
-                val updatedClaims = library.save(storage, item, page, observedAt = task?.observedAt ?: currentTimeMillis())
-                archives.remove(storage to key)?.retire()
-                finishCatalogChange(catalog, updated = updatedClaims)
-                imageRevision.update { it + 1 }
-            }
-            if (missing > 0) throw MissingImages(images.size, urls.size, false, checkNotNull(firstFailure))
+            commitContent(storage, owner, old, item, page, firstFailure)
             item
         }
 
+    /** Publish the staged page only after rechecking the account, folder and previous copy. */
+    private suspend fun commitContent(
+        storage: String,
+        owner: Int,
+        old: DownloadManifest?,
+        item: DownloadManifest,
+        page: ThreadPage,
+        firstFailure: Throwable?,
+    ) {
+        val present = item.images.size
+        val total = present + item.missingImageCount
+        contentMutex.withLock {
+            check(owner == activeOwner() && item.owner == owner && storageProvider.getStorageKey() == storage)
+            if (present < total && isCompleteCopy(storage, old)) {
+                throw MissingImages(present, total, true, checkNotNull(firstFailure))
+            }
+            val catalog = beginCatalogChange()
+            val observedAt = currentCoroutineContext()[DownloadAccount]?.observedAt ?: currentTimeMillis()
+            activeOwner()
+            val updatedClaims = library.save(storage, item, page, observedAt = observedAt)
+            archives.remove(storage to item.key)?.retire()
+            finishCatalogChange(catalog, updated = updatedClaims)
+            imageRevision.update { it + 1 }
+        }
+        if (present < total) throw MissingImages(present, total, false, checkNotNull(firstFailure))
+    }
+
     private suspend fun isDamagedMember(item: DownloadManifest, member: DownloadedImage): Boolean {
         val source = library.legacy.openArchive(item.key, item.archiveId.orEmpty()) ?: return false
-        val zip = try { ZipFile(source) }
-            catch (_: ZipFormatException) { source.close(); return true }
-            catch (error: Throwable) { source.close(); throw error }
+        val zip = try {
+            source.openZip()
+        } catch (_: ZipFormatException) {
+            return true
+        }
         return try {
             zip.checkedImage(member, zip.entries.firstOrNull { it.name == member.fileName })
             false
-        } catch (_: ZipFormatException) { true }
-        finally { zip.close() }
+        } catch (_: ZipFormatException) {
+            true
+        } finally {
+            zip.close()
+        }
     }
 
     private fun ZipFile.checkedImage(image: DownloadedImage, entry: ZipEntry?): ByteArray {
@@ -1770,7 +2027,11 @@ class DownloadRepositoryImpl(
         val owner = accountId()
         val storage = checkNotNull(storageProvider.getStorageKey())
         val oldStore = library.legacy
-        val targets = (oldStore.listManifests() + oldStore.listTagMangaManifests() + oldStore.listRssMangaManifests())
+        val targets = buildList {
+            addAll(oldStore.listManifests())
+            addAll(oldStore.listTagMangaManifests())
+            addAll(oldStore.listRssMangaManifests())
+        }
             .filter { it.owner == null || it.owner == owner }.distinctBy { it.key }
         val errors = mutableMapOf<DownloadTaskKey, Throwable>()
         onProgress(0, targets.size)
@@ -1810,12 +2071,9 @@ class DownloadRepositoryImpl(
         val images = mutableListOf<DownloadedImage>()
         val source = library.legacy.openArchive(key, old.archiveId.orEmpty())
         check(source != null || packed.isEmpty()) { "找不到 CBZ，已保留原檔" }
-        val zip = source?.let {
-            try { inspectCbz(removeCorrupt) { ZipFile(it) }.also { opened -> if (opened == null) it.close() } }
-            catch (error: Throwable) { it.close(); throw error }
-        }
+        val zip = source?.let { inspectCbz(removeCorrupt) { it.openZip() } }
         val missing = mutableSetOf<String>()
-        try {
+        zip.use {
             check(source == null || packed.isNotEmpty() || zip != null) { "CBZ 與下載清單不符，已保留原檔" }
             val entries = zip?.entries.orEmpty().filterNot { it.name.endsWith("/") }
             val expected = packed.mapTo(hashSetOf()) { it.fileName }
@@ -1838,7 +2096,7 @@ class DownloadRepositoryImpl(
                 if (bytes == null) missing += image.sourceUrl
                 else images += library.storeImage(storage, owner, image.sourceUrl, bytes, verifyExisting = true)
             }
-        } finally { zip?.close() }
+        }
         val generation = old.archiveId ?: Uuid.random().toString()
         val imported = old.sharedCopy(images, owner, generation)
         val count = old.missingImageCount + (missing - images.map { it.sourceUrl }.toSet()).size
@@ -1856,24 +2114,24 @@ class DownloadRepositoryImpl(
             }
             listOf(existing)
         } else {
-            library.save(storage, saved, page, migrating = true)
+            library.save(storage, saved, page, migrating = true, localOnly = old.owner == null)
         }
         val stored = checkNotNull(readManifest(key))
         check(stored.shared && stored.images == saved.images && stored.missingImageCount == count)
         if (key !is ThreadPageDownloadKey) check(stored.orderedSources() == old.orderedSources())
         if (page != null) check(storageProvider.readThreadPage(key)?.let { decodePage(key, it) } == page)
         val bySource = images.associateBy { it.sourceUrl }
-        for (image in old.images) {
-            val importedImage = bySource[image.sourceUrl] ?: continue
+        for ((sourceUrl, fileName) in old.images) {
+            val importedImage = bySource[sourceUrl] ?: continue
             val replacement = importedImage.archiveUri(storage.encodeUtf8().sha256().hex(), key, checkNotNull(stored.archiveId))
-            loose[image.fileName]?.let { aliases[it] = replacement }
+            loose[fileName]?.let { aliases[it] = replacement }
         }
         database.transaction {
             remapCovers(aliases)
-            for (image in old.images) {
-                val uri = loose[image.fileName] ?: continue
+            for ((sourceUrl, fileName) in old.images) {
+                val uri = loose[fileName] ?: continue
                 val previous = uri.encodeUtf8().sha256().hex()
-                val replacement = image.sourceUrl.encodeUtf8().sha256().hex()
+                val replacement = sourceUrl.encodeUtf8().sha256().hex()
                 readerIndex.remapImagePosition(replacement, previous, key.pageKey.tid.toLong())
                 readerIndex.remapTextPosition(replacement, previous, key.pageKey.tid.toLong())
             }
@@ -1934,23 +2192,23 @@ class DownloadRepositoryImpl(
         upsertAll(entries)
     }
 
-    private suspend fun downloadedOrFetch(source: String): ByteArray {
+    private suspend fun downloadedOrFetch(source: String, quota: DownloadQuotaLedger?): ByteArray {
         val storage = checkNotNull(storageProvider.getStorageKey())
         val owner = activeOwner()
         val id = source.encodeUtf8().sha256().hex()
         val revision = currentCoroutineContext()[DownloadAccount]?.revision ?: accessRevision()
         return pendingImages.read("$storage|$owner|$revision|$id") {
-            val copies = readerIndex.imageCopies(storage, owner.toLong(), id).executeAsList()
-            for (copy in copies) {
-                val key = json.decodeFromString<DownloadTaskKey>(copy.taskKey)
-                val ref = ArchivedImage(storage.encodeUtf8().sha256().hex(), key, copy.fileName, copy.generation, id)
+            val copies = readerIndex.imageCopies(storage, indexOwner(owner), id).executeAsList()
+            for ((taskKey, generation, fileName, expectedBytes) in copies) {
+                val key = json.decodeFromString<DownloadTaskKey>(taskKey)
+                val ref = ArchivedImage(storage.encodeUtf8().sha256().hex(), key, fileName, generation, id)
                 val bytes = try { openArchivedImage(ref.uri()).buffer().use { it.readByteArray() } }
                     catch (cancelled: CancellationException) { throw cancelled }
-                    catch (error: Exception) { null }
-                if (bytes != null && bytes.size.toLong() == copy.bytes) return@read bytes
+                    catch (_: Exception) { null }
+                if (bytes != null && bytes.size.toLong() == expectedBytes) return@read bytes
             }
             activeOwner()
-            imageFetcher.fetchForDownload(source).also { activeOwner() }
+            imageFetcher.fetchForDownload(source, quota).also { activeOwner() }
         }
     }
 
@@ -1996,6 +2254,10 @@ class DownloadRepositoryImpl(
         restoreQueue(storageKey)
     }
 
+    // Work submitted from another window or account must still expose the Resume action.
+    private fun DownloadQueueEntry.respectPause(): DownloadQueueEntry =
+        if (paused && status == DownloadStatus.Queued) copy(status = DownloadStatus.Paused) else this
+
     private suspend fun upsert(incoming: DownloadQueueEntry) {
         val owner = activeOwner()
         val entry = if (incoming.owner == null) incoming.copy(owner = owner) else incoming
@@ -2005,10 +2267,9 @@ class DownloadRepositoryImpl(
             _queue.update { entries ->
                 val previous = entries.firstOrNull { it.key == entry.key && it.visibleTo(entry.owner) }
                 val without = entries.filterNot { it.key == entry.key && it.visibleTo(entry.owner) }
-                (without + entry.preserveQueuedAt(previous)).sortedWith(compareBy { it.key.stableId })
+                (without + entry.preserveQueuedAt(previous).respectPause()).sortedWith(compareBy { it.key.stableId })
             }
         }
-        backgroundController.onQueueChanged(queue.value)
         if (entry.status == DownloadStatus.Downloaded) {
             // A reopen immediately after success must not replay a stale Downloading entry.
             writeQueueSnapshot()
@@ -2027,11 +2288,10 @@ class DownloadRepositoryImpl(
             _queue.update { entries ->
                 val previousByKey = entries.filter { it.visibleTo(owner) }.associateBy { it.key }
                 val without = entries.filterNot { it.visibleTo(owner) && it.key in newEntriesByKey }
-                val replacements = newEntriesByKey.values.map { it.preserveQueuedAt(previousByKey[it.key]) }
+                val replacements = newEntriesByKey.values.map { it.preserveQueuedAt(previousByKey[it.key]).respectPause() }
                 (without + replacements).sortedWith(compareBy { it.key.stableId })
             }
         }
-        backgroundController.onQueueChanged(queue.value)
         persistQueue()
     }
 
@@ -2065,13 +2325,14 @@ private fun threadImageFileName(source: String): String {
 }
 
 private fun threadImageSource(raw: String): String? {
+    if (raw.startsWith("data:", ignoreCase = true) || raw.startsWith("yamibo-image://")) return null
     if (raw.isBlank() || raw.contains("none.gif", ignoreCase = true) || raw.contains("/smiley/", ignoreCase = true)) return null
     return normalizeDownloadImageUrl(raw).takeIf { it.startsWith("https://") || it.startsWith("http://") }
 }
 
 /** HTML readers prefer Discuz lazy-image attributes over the placeholder src. */
 private fun threadImageDocument(html: String) =
-    if (html.contains("<img", ignoreCase = true)) Ksoup.parseBodyFragment(html) else null
+    if (html.hasReaderImageTag()) Ksoup.parseBodyFragment(html) else null
 
 internal fun ThreadPage.threadImageUrls(): Set<String> = buildSet {
     for (post in posts) {
@@ -2082,6 +2343,7 @@ internal fun ThreadPage.threadImageUrls(): Set<String> = buildSet {
 /** Only the read-time copy contains local URIs and manual retry references. */
 private fun ThreadPage.mapThreadImages(transform: (String) -> String): ThreadPage = copy(posts = posts.map { post ->
     val document = threadImageDocument(post.contentHtml)
+    if (document == null && post.images.isEmpty()) return@map post
     val html = if (document != null) {
         document.outputSettings().prettyPrint(false)
         document.select("img").forEach { element ->
@@ -2096,6 +2358,7 @@ private fun ThreadPage.mapThreadImages(transform: (String) -> String): ThreadPag
 })
 
 internal const val DOWNLOAD_QUEUE_TERMINAL_RETENTION_MS: Long = 24L * 60L * 60L * 1000L
+private const val DEVICE_INDEX_SLOT = "device-download-index-v1"
 private const val TAG = "DownloadRepository"
 
 private fun DownloadQueueEntry.preserveQueuedAt(previous: DownloadQueueEntry?): DownloadQueueEntry =
@@ -2113,6 +2376,7 @@ internal fun pruneExpiredQueueEntries(
     }
 
 private fun imageFailureReason(error: Throwable): String {
+    if (error is DownloadQuotaExceededException) return checkNotNull(error.message)
     val message = error.message.orEmpty()
     // Transport exceptions may contain signed URLs. Persist only a status or a known category.
     if (message.length == 8 && message.startsWith("HTTP ") &&

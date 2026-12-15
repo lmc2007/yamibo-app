@@ -1,4 +1,4 @@
-package me.thenano.yamibo.yamibo_app.repository
+package me.thenano.yamibo.yamibo_app.repository.readhistory
 
 import io.github.littlesurvival.dto.value.ForumId
 import io.github.littlesurvival.dto.value.PostId
@@ -6,20 +6,72 @@ import io.github.littlesurvival.dto.value.TagId
 import io.github.littlesurvival.dto.value.ThreadId
 import io.github.littlesurvival.dto.value.UserId
 import me.thenano.yamibo.yamibo_app.Database
-import me.thenano.yamibo.yamibo_app.i18n.i18n
-import me.thenano.yamibo.yamibo_app.db.DatabaseFactory
-import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
-import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
+import me.thenano.yamibo.yamibo_app.ImageReadingHistory as ImageReadingHistoryRow
 import me.thenano.yamibo.yamibo_app.MangaTagReadingHistory
 import me.thenano.yamibo.yamibo_app.ReadingHistory
-import me.thenano.yamibo.yamibo_app.RssCatalogReadingHistory
-import me.thenano.yamibo.yamibo_app.RssSearchReadingHistory
-import me.thenano.yamibo.yamibo_app.TagCatalogReadingHistory
+import me.thenano.yamibo.yamibo_app.i18n.i18n
+import me.thenano.yamibo.yamibo_app.repository.FavoriteStoreRepository.FavoriteTargetType
+import me.thenano.yamibo.yamibo_app.repository.ReadHistoryRepository
+import me.thenano.yamibo.yamibo_app.repository.ReadHistoryRepository.AnyReadingHistory
+import me.thenano.yamibo.yamibo_app.repository.ReadHistoryRepository.HistoryFilter
+import me.thenano.yamibo.yamibo_app.repository.ReadHistoryRepository.HistoryFilterCount
+import me.thenano.yamibo.yamibo_app.repository.ReadHistoryRepository.ImageAnchor
+import me.thenano.yamibo.yamibo_app.repository.ReadHistoryRepository.ImageReadingHistory
+import me.thenano.yamibo.yamibo_app.repository.ReadHistoryRepository.LastVisitLookup
+import me.thenano.yamibo.yamibo_app.repository.ReadHistoryRepository.ReadingDurationDay
+import me.thenano.yamibo.yamibo_app.repository.ReadHistoryRepository.RssCatalogReadingHistory
+import me.thenano.yamibo.yamibo_app.repository.ReadHistoryRepository.RssSearchReadingHistory
+import me.thenano.yamibo.yamibo_app.repository.ReadHistoryRepository.TagCatalogReadingHistory
+import me.thenano.yamibo.yamibo_app.repository.ReadHistoryRepository.TagMangaReadingHistory
+import me.thenano.yamibo.yamibo_app.repository.ReadHistoryRepository.ThreadEntryType
+import me.thenano.yamibo.yamibo_app.repository.ReadHistoryRepository.ThreadHistoryOrigin
+import me.thenano.yamibo.yamibo_app.repository.ReadHistoryRepository.ThreadReadingHistory
+import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
+import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
+import me.thenano.yamibo.yamibo_app.RssCatalogReadingHistory as RssCatalogReadingHistoryRow
+import me.thenano.yamibo.yamibo_app.RssSearchReadingHistory as RssSearchReadingHistoryRow
+import me.thenano.yamibo.yamibo_app.TagCatalogReadingHistory as TagCatalogReadingHistoryRow
 
-class AndroidReadHistoryRepository(
+/**
+ * SQLDelight mutation entry points used inside the AppSync transaction.
+ *
+ * Public callers continue to use [ReadHistoryRepository]'s suspend API. These methods exist so
+ * the operation recorder can keep the local row and its AppSync operation atomic without bridging
+ * a suspend call with runBlocking.
+ */
+internal interface TransactionalReadHistoryRepository : ReadHistoryRepository {
+    fun threadHistoryForDeletion(
+        tid: ThreadId,
+        type: ThreadEntryType,
+        author: UserId?,
+    ): List<ThreadReadingHistory>
+    fun allThreadHistoryForDeletion(): List<ThreadReadingHistory>
+    /** Returns the previous visit time, including when a stale write was ignored. */
+    fun savePositionSynchronously(history: ThreadReadingHistory): Long?
+    fun deleteHistorySynchronously(history: ThreadReadingHistory)
+    fun deleteHistoryBatchSynchronously(items: List<ThreadReadingHistory>)
+    fun deleteAllThreadHistorySynchronously()
+    /** Returns the previous visit time from the same transaction as the position write. */
+    fun saveImagePositionSynchronously(history: ImageReadingHistory): Long?
+    fun saveTagMangaReaderModeHistorySynchronously(history: TagMangaReadingHistory)
+    fun deleteMangaTagHistorySynchronously(tagId: TagId)
+
+    fun saveTagCatalogThreadHistorySynchronously(history: TagCatalogReadingHistory)
+    fun deleteTagCatalogThreadHistorySynchronously(tagId: TagId)
+
+    fun saveRssSearchReaderModeHistorySynchronously(history: RssSearchReadingHistory)
+    fun deleteRssSearchHistorySynchronously(subscriptionId: Long)
+
+    fun saveRssCatalogThreadHistorySynchronously(history: RssCatalogReadingHistory)
+    fun deleteRssCatalogThreadHistorySynchronously(subscriptionId: Long)
+    fun deleteCombinedHistoryBatchSynchronously(items: List<AnyReadingHistory>)
+    fun deleteAllCombinedHistorySynchronously()
+    fun recordReadingDurationSynchronously(dateKey: String, durationMillis: Long)
+}
+
+internal class SqlDelightReadHistoryRepository(
     private val db: Database,
-) : ReadHistoryRepository, SynchronousReaderPersistence {
-    constructor(dbFactory: DatabaseFactory) : this(Database(dbFactory.createDriver()))
+) : TransactionalReadHistoryRepository {
     private companion object {
         const val COMBINED_HISTORY_BATCH_SIZE = 500L
         const val MAX_HISTORY_ITEMS = 2000L
@@ -28,21 +80,21 @@ class AndroidReadHistoryRepository(
     private val queries = db.readingHistoryQueries
     private val readingTimeQueries = db.readingTimeStatQueries
 
-    override suspend fun savePosition(history: ReadHistoryRepository.ThreadReadingHistory) {
+    override suspend fun savePosition(history: ThreadReadingHistory) {
         savePositionSynchronously(history)
     }
 
-    override fun threadHistoryForDeletion(tid: ThreadId, type: ReadHistoryRepository.ThreadEntryType, author: UserId?) =
+    override fun threadHistoryForDeletion(tid: ThreadId, type: ThreadEntryType, author: UserId?) =
         queries.getAllByThreadKey(tid.value.toLong(), type.name, author?.value?.toLong() ?: 0L)
             .executeAsList().map { it.toHistory() }
 
     override fun allThreadHistoryForDeletion() = queries.getAllForBackup().executeAsList().map { it.toHistory() }
 
-    private fun lastVisitForOrigin(history: ReadHistoryRepository.ThreadReadingHistory): Long? =
+    private fun lastVisitForOrigin(history: ThreadReadingHistory): Long? =
         queries.timeOfOrigin(history.threadId.value.toLong(), history.threadType.name,
             history.authorId?.value?.toLong() ?: 0L, history.historyOrigin.name).executeAsOneOrNull()
 
-    override fun savePositionSynchronously(history: ReadHistoryRepository.ThreadReadingHistory): Long? =
+    override fun savePositionSynchronously(history: ThreadReadingHistory): Long? =
         db.transactionWithResult {
             val previous = lastVisitForOrigin(history)
             if (previous != null && previous > history.lastVisitTime) return@transactionWithResult previous
@@ -80,13 +132,13 @@ class AndroidReadHistoryRepository(
         }
 
     override suspend fun getLastVisitTimes(
-        lookups: Collection<ReadHistoryRepository.LastVisitLookup>,
+        lookups: Collection<LastVisitLookup>,
         isMangaMode: Boolean,
     ): Map<Long, Long> {
         if (lookups.isEmpty()) return emptyMap()
         val threadLookups = lookups.filter {
-            it.targetType == FavoriteStoreRepository.FavoriteTargetType.ThreadNormal ||
-                it.targetType == FavoriteStoreRepository.FavoriteTargetType.ThreadNovel
+            it.targetType == FavoriteTargetType.ThreadNormal ||
+                it.targetType == FavoriteTargetType.ThreadNovel
         }
         val threadRows = threadLookups.map { it.targetId }.distinct().takeIf { it.isNotEmpty() }
             ?.let { queries.getByThreadIds(it).executeAsList() }
@@ -94,12 +146,12 @@ class AndroidReadHistoryRepository(
             .associateBy {
                 Triple(
                     it.threadId,
-                    ReadHistoryRepository.ThreadEntryType.fromStorage(it.threadType),
+                    threadEntryTypeFromStorage(it.threadType),
                     it.authorId,
                 )
             }
         val tagLookups = lookups.filter {
-            it.targetType == FavoriteStoreRepository.FavoriteTargetType.TagManga
+            it.targetType == FavoriteTargetType.TagManga
         }
         val tagIds = tagLookups.map { it.targetId }.distinct()
         val tagTimes = if (tagIds.isEmpty()) {
@@ -110,7 +162,7 @@ class AndroidReadHistoryRepository(
             tagCatalogQueries.getByTagIds(tagIds).executeAsList().associate { it.tagId to it.lastVisitTime }
         }
         val rssLookups = lookups.filter {
-            it.targetType == FavoriteStoreRepository.FavoriteTargetType.RssSearch
+            it.targetType == FavoriteTargetType.RssSearch
         }
         val rssIds = rssLookups.map { it.targetId }.distinct()
         val rssTimes = if (rssIds.isEmpty()) {
@@ -124,16 +176,16 @@ class AndroidReadHistoryRepository(
         }
         return lookups.associate { lookup ->
             val value = when (lookup.targetType) {
-                FavoriteStoreRepository.FavoriteTargetType.ThreadNormal ->
-                    threadRows[Triple(lookup.targetId, ReadHistoryRepository.ThreadEntryType.Normal, 0L)]?.lastVisitTime
-                FavoriteStoreRepository.FavoriteTargetType.ThreadNovel ->
+                FavoriteTargetType.ThreadNormal ->
+                    threadRows[Triple(lookup.targetId, ThreadEntryType.Normal, 0L)]?.lastVisitTime
+                FavoriteTargetType.ThreadNovel ->
                     threadRows[Triple(
                         lookup.targetId,
-                        ReadHistoryRepository.ThreadEntryType.Novel,
+                        ThreadEntryType.Novel,
                         lookup.authorId?.value?.toLong() ?: 0L,
                     )]?.lastVisitTime
-                FavoriteStoreRepository.FavoriteTargetType.TagManga -> tagTimes[lookup.targetId]
-                FavoriteStoreRepository.FavoriteTargetType.RssSearch -> rssTimes[lookup.targetId]
+                FavoriteTargetType.TagManga -> tagTimes[lookup.targetId]
+                FavoriteTargetType.RssSearch -> rssTimes[lookup.targetId]
             }
             lookup.itemId to (value ?: 0L)
         }
@@ -142,9 +194,9 @@ class AndroidReadHistoryRepository(
 
     override suspend fun getPosition(
         tid: ThreadId,
-        threadType: ReadHistoryRepository.ThreadEntryType,
+        threadType: ThreadEntryType,
         authorId: UserId?
-    ): ReadHistoryRepository.ThreadReadingHistory? {
+    ): ThreadReadingHistory? {
         return queries.getByThreadKey(
             threadId = tid.value.toLong(),
             threadType = threadType.name,
@@ -155,7 +207,7 @@ class AndroidReadHistoryRepository(
     override suspend fun getLatestTextPosition(tid: ThreadId) =
         queries.latestDirectInThread(tid.value.toLong()).executeAsOneOrNull()?.toAnchoredHistory()
 
-    private fun ReadingHistory.toAnchoredHistory(): ReadHistoryRepository.ThreadReadingHistory {
+    private fun ReadingHistory.toAnchoredHistory(): ThreadReadingHistory {
         val basic = toHistory()
         val anchor = queries.getTextAnchor(threadId, threadType, authorId, historyOrigin, lastVisitTime)
             .executeAsOneOrNull() ?: return basic
@@ -166,7 +218,7 @@ class AndroidReadHistoryRepository(
     override suspend fun getHistoryPage(
         page: Int,
         pageSize: Int
-    ): List<ReadHistoryRepository.ThreadReadingHistory> {
+    ): List<ThreadReadingHistory> {
         val offset = (page - 1).coerceAtLeast(0) * pageSize
         return queries.getPage(pageSize.toLong(), offset.toLong())
             .executeAsList()
@@ -179,13 +231,13 @@ class AndroidReadHistoryRepository(
 
     override suspend fun deleteHistory(
         tid: ThreadId,
-        threadType: ReadHistoryRepository.ThreadEntryType,
+        threadType: ThreadEntryType,
         authorId: UserId?
     ) {
         getPosition(tid, threadType, authorId)?.let(::deleteHistorySynchronously)
     }
 
-    override fun deleteHistorySynchronously(history: ReadHistoryRepository.ThreadReadingHistory) {
+    override fun deleteHistorySynchronously(history: ThreadReadingHistory) {
         queries.deleteByThreadKey(
             threadId = history.threadId.value.toLong(),
             threadType = history.threadType.name,
@@ -205,7 +257,7 @@ class AndroidReadHistoryRepository(
         query: String,
         page: Int,
         pageSize: Int
-    ): List<ReadHistoryRepository.ThreadReadingHistory> {
+    ): List<ThreadReadingHistory> {
         val offset = (page - 1).coerceAtLeast(0) * pageSize
         return queries.searchByName(query, pageSize.toLong(), offset.toLong())
             .executeAsList()
@@ -216,11 +268,11 @@ class AndroidReadHistoryRepository(
         return queries.countByName(query).executeAsOne()
     }
 
-    override suspend fun deleteHistoryBatch(items: List<ReadHistoryRepository.ThreadReadingHistory>) {
+    override suspend fun deleteHistoryBatch(items: List<ThreadReadingHistory>) {
         deleteHistoryBatchSynchronously(items)
     }
 
-    override fun deleteHistoryBatchSynchronously(items: List<ReadHistoryRepository.ThreadReadingHistory>) {
+    override fun deleteHistoryBatchSynchronously(items: List<ThreadReadingHistory>) {
         if (items.isEmpty()) return
         db.transaction {
             items.forEach { item ->
@@ -233,9 +285,12 @@ class AndroidReadHistoryRepository(
         }
     }
 
-    private fun ReadingHistory.toHistory(): ReadHistoryRepository.ThreadReadingHistory {
-        return ReadHistoryRepository.ThreadReadingHistory(
-            threadType = ReadHistoryRepository.ThreadEntryType.fromStorage(threadType),
+    private fun threadEntryTypeFromStorage(value: String?): ThreadEntryType =
+        ThreadEntryType.entries.firstOrNull { it.name == value } ?: ThreadEntryType.Normal
+
+    private fun ReadingHistory.toHistory(): ThreadReadingHistory {
+        return ThreadReadingHistory(
+            threadType = threadEntryTypeFromStorage(threadType),
             threadName = threadName,
             threadId = ThreadId(threadId.toInt()),
             threadCover = threadCover,
@@ -255,18 +310,18 @@ class AndroidReadHistoryRepository(
             viewportHeight = viewportHeight?.toInt(),
             firstVisibleItemIndex = firstVisibleItemIndex?.toInt(),
             firstVisibleItemOffset = firstVisibleItemOffset?.toInt(),
-            historyOrigin = ReadHistoryRepository.ThreadHistoryOrigin.fromStorage(historyOrigin),
+            historyOrigin = ThreadHistoryOrigin.entries.firstOrNull { it.name == historyOrigin } ?: ThreadHistoryOrigin.Direct,
             lastVisitTime = lastVisitTime
         )
     }
 
     private val imageQueries = db.imageReadingHistoryQueries
 
-    override suspend fun saveImagePosition(history: ReadHistoryRepository.ImageReadingHistory) {
+    override suspend fun saveImagePosition(history: ImageReadingHistory) {
         saveImagePositionSynchronously(history)
     }
 
-    override fun saveImagePositionSynchronously(history: ReadHistoryRepository.ImageReadingHistory): Long? =
+    override fun saveImagePositionSynchronously(history: ImageReadingHistory): Long? =
         db.transactionWithResult {
             val observed = imageQueries.getByPostId(history.postId.value.toLong()).executeAsOneOrNull()?.lastVisitTime
             if (observed != null && observed > history.lastVisitTime) return@transactionWithResult observed
@@ -289,7 +344,7 @@ class AndroidReadHistoryRepository(
             observed
         }
 
-    override suspend fun getImagePosition(postId: PostId): ReadHistoryRepository.ImageReadingHistory? {
+    override suspend fun getImagePosition(postId: PostId): ImageReadingHistory? {
         return imageQueries.getByPostId(postId.value.toLong()).executeAsOneOrNull()?.toReaderPosition()
     }
 
@@ -300,7 +355,7 @@ class AndroidReadHistoryRepository(
         imageQueries.atObservation(tid.value.toLong(), observedAt).executeAsOneOrNull()?.toReaderPosition()
 
     override suspend fun deleteImagePositionAt(
-        tid: ThreadId, observedAt: Long, applyDelete: (ReadHistoryRepository.ImageReadingHistory, () -> Unit) -> Unit,
+        tid: ThreadId, observedAt: Long, applyDelete: (ImageReadingHistory, () -> Unit) -> Unit,
     ): Boolean = db.transactionWithResult {
         val image = imageQueries.atObservation(tid.value.toLong(), observedAt).executeAsOneOrNull()
             ?: return@transactionWithResult false
@@ -312,14 +367,14 @@ class AndroidReadHistoryRepository(
         deleted
     }
 
-    private fun me.thenano.yamibo.yamibo_app.ImageReadingHistory.toReaderPosition(): ReadHistoryRepository.ImageReadingHistory {
+    private fun ImageReadingHistoryRow.toReaderPosition(): ImageReadingHistory {
         val anchor = imageQueries.getAnchor(postId, lastVisitTime).executeAsOneOrNull()
-        return ReadHistoryRepository.ImageReadingHistory(
+        return ImageReadingHistory(
             postId = PostId(postId.toInt()), threadId = ThreadId(threadId.toInt()),
             pageIndex = pageIndex.toInt(), totalPages = totalPages.toInt(),
             firstVisibleItemIndex = firstVisibleItemIndex?.toInt(), firstVisibleItemOffset = firstVisibleItemOffset?.toInt(),
             lastVisitTime = lastVisitTime, anchor = anchor?.let {
-                ReadHistoryRepository.ImageAnchor(PostId(it.floorPid.toInt()), it.sourceId, it.occurrence.toInt(),
+                ImageAnchor(PostId(it.floorPid.toInt()), it.sourceId, it.occurrence.toInt(),
                     it.page.toInt(), it.authorId?.let { uid -> UserId(uid.toInt()) })
             },
         )
@@ -328,12 +383,12 @@ class AndroidReadHistoryRepository(
     private val mangaTagQueries = db.mangaTagReadingHistoryQueries
     private val tagCatalogQueries = db.tagCatalogReadingHistoryQueries
 
-    override suspend fun saveTagMangaReaderModeHistory(history: ReadHistoryRepository.TagMangaReadingHistory) {
+    override suspend fun saveTagMangaReaderModeHistory(history: TagMangaReadingHistory) {
         saveTagMangaReaderModeHistorySynchronously(history)
     }
 
     override fun saveTagMangaReaderModeHistorySynchronously(
-        history: ReadHistoryRepository.TagMangaReadingHistory,
+        history: TagMangaReadingHistory,
     ) {
         mangaTagQueries.upsert(
             tagId = history.tagId.value.toLong(),
@@ -351,10 +406,10 @@ class AndroidReadHistoryRepository(
         mangaTagQueries.trimToLatest(MAX_HISTORY_ITEMS)
     }
 
-    override suspend fun getTagMangaReaderModeHistoryPosition(tagId: TagId): ReadHistoryRepository.TagMangaReadingHistory? {
+    override suspend fun getTagMangaReaderModeHistoryPosition(tagId: TagId): TagMangaReadingHistory? {
         val history = mangaTagQueries.getByTagId(tagId.value.toLong()).executeAsOneOrNull()
         return history?.let {
-            ReadHistoryRepository.TagMangaReadingHistory(
+            TagMangaReadingHistory(
                 tagId = TagId(it.tagId.toInt()),
                 tagName = it.tagName,
                 tagPage = it.tagPage.toInt(),
@@ -378,38 +433,43 @@ class AndroidReadHistoryRepository(
         mangaTagQueries.deleteByTagId(tagId.value.toLong())
     }
 
-    override suspend fun saveTagCatalogThreadHistory(history: ReadHistoryRepository.TagCatalogReadingHistory) {
+    override suspend fun saveTagCatalogThreadHistory(history: TagCatalogReadingHistory) {
         saveTagCatalogThreadHistorySynchronously(history)
     }
 
     override fun saveTagCatalogThreadHistorySynchronously(
-        history: ReadHistoryRepository.TagCatalogReadingHistory,
+        history: TagCatalogReadingHistory,
     ) {
-        tagCatalogQueries.upsert(
-            tagId = history.tagId.value.toLong(),
-            tagName = history.tagName,
-            tagPage = history.tagPage.toLong(),
-            threadId = history.threadId.value.toLong(),
-            threadTitle = history.threadTitle,
-            threadPage = history.threadPage.toLong(),
-            postId = history.postId.value.toLong(),
-            postTitle = history.postTitle,
-            authorId = history.authorId?.value?.toLong(),
-            anchorPostId = history.anchorPostId,
-            anchorPostRatio = history.anchorPostRatio?.toDouble(),
-            anchorBlockId = history.anchorBlockId,
-            anchorBlockType = history.anchorBlockType,
-            anchorBlockRatio = history.anchorBlockRatio?.toDouble(),
-            viewportHeight = history.viewportHeight?.toLong(),
-            firstVisibleItemIndex = history.firstVisibleItemIndex?.toLong(),
-            firstVisibleItemOffset = history.firstVisibleItemOffset?.toLong(),
-            lastVisitTime = history.lastVisitTime,
-            coverUrl = history.coverUrl,
-        )
-        tagCatalogQueries.trimToLatest(MAX_HISTORY_ITEMS)
+        db.transaction {
+            // A late retry from a disposed reader must not replace a newer catalog visit.
+            val current = tagCatalogQueries.getByTagId(history.tagId.value.toLong()).executeAsOneOrNull()
+            if (current != null && current.lastVisitTime > history.lastVisitTime) return@transaction
+            tagCatalogQueries.upsert(
+                tagId = history.tagId.value.toLong(),
+                tagName = history.tagName,
+                tagPage = history.tagPage.toLong(),
+                threadId = history.threadId.value.toLong(),
+                threadTitle = history.threadTitle,
+                threadPage = history.threadPage.toLong(),
+                postId = history.postId.value.toLong(),
+                postTitle = history.postTitle,
+                authorId = history.authorId?.value?.toLong(),
+                anchorPostId = history.anchorPostId,
+                anchorPostRatio = history.anchorPostRatio?.toDouble(),
+                anchorBlockId = history.anchorBlockId,
+                anchorBlockType = history.anchorBlockType,
+                anchorBlockRatio = history.anchorBlockRatio?.toDouble(),
+                viewportHeight = history.viewportHeight?.toLong(),
+                firstVisibleItemIndex = history.firstVisibleItemIndex?.toLong(),
+                firstVisibleItemOffset = history.firstVisibleItemOffset?.toLong(),
+                lastVisitTime = history.lastVisitTime,
+                coverUrl = history.coverUrl,
+            )
+            tagCatalogQueries.trimToLatest(MAX_HISTORY_ITEMS)
+        }
     }
 
-    override suspend fun getTagCatalogThreadHistoryPosition(tagId: TagId): ReadHistoryRepository.TagCatalogReadingHistory? {
+    override suspend fun getTagCatalogThreadHistoryPosition(tagId: TagId): TagCatalogReadingHistory? {
         return tagCatalogQueries.getByTagId(tagId.value.toLong()).executeAsOneOrNull()?.toHistory()
     }
 
@@ -421,9 +481,9 @@ class AndroidReadHistoryRepository(
         tagCatalogQueries.getByTagId(tagId.value.toLong()).executeAsOneOrNull()?.let { history ->
             queries.deleteByThreadOrigin(
                 threadId = history.threadId,
-                threadType = ReadHistoryRepository.ThreadEntryType.Normal.name,
+                threadType = ThreadEntryType.Normal.name,
                 authorId = history.authorId ?: 0L,
-                historyOrigin = ReadHistoryRepository.ThreadHistoryOrigin.TagCatalog.name,
+                historyOrigin = ThreadHistoryOrigin.TagCatalog.name,
             )
         }
         tagCatalogQueries.deleteByTagId(tagId.value.toLong())
@@ -432,12 +492,12 @@ class AndroidReadHistoryRepository(
     private val rssSearchQueries = db.rssSearchReadingHistoryQueries
     private val rssCatalogQueries = db.rssCatalogReadingHistoryQueries
 
-    override suspend fun saveRssSearchReaderModeHistory(history: ReadHistoryRepository.RssSearchReadingHistory) {
+    override suspend fun saveRssSearchReaderModeHistory(history: RssSearchReadingHistory) {
         saveRssSearchReaderModeHistorySynchronously(history)
     }
 
     override fun saveRssSearchReaderModeHistorySynchronously(
-        history: ReadHistoryRepository.RssSearchReadingHistory,
+        history: RssSearchReadingHistory,
     ) {
         rssSearchQueries.upsert(
             subscriptionId = history.subscriptionId,
@@ -456,7 +516,7 @@ class AndroidReadHistoryRepository(
         rssSearchQueries.trimToLatest(MAX_HISTORY_ITEMS)
     }
 
-    override suspend fun getRssSearchReaderModeHistoryPosition(subscriptionId: Long): ReadHistoryRepository.RssSearchReadingHistory? {
+    override suspend fun getRssSearchReaderModeHistoryPosition(subscriptionId: Long): RssSearchReadingHistory? {
         return rssSearchQueries.getBySubscriptionId(subscriptionId).executeAsOneOrNull()?.toHistory()
     }
 
@@ -468,39 +528,44 @@ class AndroidReadHistoryRepository(
         rssSearchQueries.deleteBySubscriptionId(subscriptionId)
     }
 
-    override suspend fun saveRssCatalogThreadHistory(history: ReadHistoryRepository.RssCatalogReadingHistory) {
+    override suspend fun saveRssCatalogThreadHistory(history: RssCatalogReadingHistory) {
         saveRssCatalogThreadHistorySynchronously(history)
     }
 
     override fun saveRssCatalogThreadHistorySynchronously(
-        history: ReadHistoryRepository.RssCatalogReadingHistory,
+        history: RssCatalogReadingHistory,
     ) {
-        rssCatalogQueries.upsert(
-            subscriptionId = history.subscriptionId,
-            subscriptionTitle = history.subscriptionTitle,
-            subscriptionQuery = history.subscriptionQuery,
-            subscriptionPage = history.subscriptionPage.toLong(),
-            threadId = history.threadId.value.toLong(),
-            threadTitle = history.threadTitle,
-            threadPage = history.threadPage.toLong(),
-            postId = history.postId.value.toLong(),
-            postTitle = history.postTitle,
-            authorId = history.authorId?.value?.toLong(),
-            anchorPostId = history.anchorPostId,
-            anchorPostRatio = history.anchorPostRatio?.toDouble(),
-            anchorBlockId = history.anchorBlockId,
-            anchorBlockType = history.anchorBlockType,
-            anchorBlockRatio = history.anchorBlockRatio?.toDouble(),
-            viewportHeight = history.viewportHeight?.toLong(),
-            firstVisibleItemIndex = history.firstVisibleItemIndex?.toLong(),
-            firstVisibleItemOffset = history.firstVisibleItemOffset?.toLong(),
-            lastVisitTime = history.lastVisitTime,
-            coverUrl = history.coverUrl,
-        )
-        rssCatalogQueries.trimToLatest(MAX_HISTORY_ITEMS)
+        db.transaction {
+            // A late retry from a disposed reader must not replace a newer catalog visit.
+            val current = rssCatalogQueries.getBySubscriptionId(history.subscriptionId).executeAsOneOrNull()
+            if (current != null && current.lastVisitTime > history.lastVisitTime) return@transaction
+            rssCatalogQueries.upsert(
+                subscriptionId = history.subscriptionId,
+                subscriptionTitle = history.subscriptionTitle,
+                subscriptionQuery = history.subscriptionQuery,
+                subscriptionPage = history.subscriptionPage.toLong(),
+                threadId = history.threadId.value.toLong(),
+                threadTitle = history.threadTitle,
+                threadPage = history.threadPage.toLong(),
+                postId = history.postId.value.toLong(),
+                postTitle = history.postTitle,
+                authorId = history.authorId?.value?.toLong(),
+                anchorPostId = history.anchorPostId,
+                anchorPostRatio = history.anchorPostRatio?.toDouble(),
+                anchorBlockId = history.anchorBlockId,
+                anchorBlockType = history.anchorBlockType,
+                anchorBlockRatio = history.anchorBlockRatio?.toDouble(),
+                viewportHeight = history.viewportHeight?.toLong(),
+                firstVisibleItemIndex = history.firstVisibleItemIndex?.toLong(),
+                firstVisibleItemOffset = history.firstVisibleItemOffset?.toLong(),
+                lastVisitTime = history.lastVisitTime,
+                coverUrl = history.coverUrl,
+            )
+            rssCatalogQueries.trimToLatest(MAX_HISTORY_ITEMS)
+        }
     }
 
-    override suspend fun getRssCatalogThreadHistoryPosition(subscriptionId: Long): ReadHistoryRepository.RssCatalogReadingHistory? {
+    override suspend fun getRssCatalogThreadHistoryPosition(subscriptionId: Long): RssCatalogReadingHistory? {
         return rssCatalogQueries.getBySubscriptionId(subscriptionId).executeAsOneOrNull()?.toHistory()
     }
 
@@ -512,16 +577,16 @@ class AndroidReadHistoryRepository(
         rssCatalogQueries.getBySubscriptionId(subscriptionId).executeAsOneOrNull()?.let { history ->
             queries.deleteByThreadOrigin(
                 threadId = history.threadId,
-                threadType = ReadHistoryRepository.ThreadEntryType.Normal.name,
+                threadType = ThreadEntryType.Normal.name,
                 authorId = history.authorId ?: 0L,
-                historyOrigin = ReadHistoryRepository.ThreadHistoryOrigin.RssCatalog.name,
+                historyOrigin = ThreadHistoryOrigin.RssCatalog.name,
             )
         }
         rssCatalogQueries.deleteBySubscriptionId(subscriptionId)
     }
 
-    private fun RssSearchReadingHistory.toHistory(): ReadHistoryRepository.RssSearchReadingHistory {
-        return ReadHistoryRepository.RssSearchReadingHistory(
+    private fun RssSearchReadingHistoryRow.toHistory(): RssSearchReadingHistory {
+        return RssSearchReadingHistory(
             subscriptionId = subscriptionId,
             subscriptionTitle = subscriptionTitle,
             subscriptionQuery = subscriptionQuery,
@@ -537,8 +602,8 @@ class AndroidReadHistoryRepository(
         )
     }
 
-    private fun RssCatalogReadingHistory.toHistory(): ReadHistoryRepository.RssCatalogReadingHistory {
-        return ReadHistoryRepository.RssCatalogReadingHistory(
+    private fun RssCatalogReadingHistoryRow.toHistory(): RssCatalogReadingHistory {
+        return RssCatalogReadingHistory(
             subscriptionId = subscriptionId,
             subscriptionTitle = subscriptionTitle,
             subscriptionQuery = subscriptionQuery,
@@ -562,8 +627,8 @@ class AndroidReadHistoryRepository(
         )
     }
 
-    private fun MangaTagReadingHistory.toHistory(): ReadHistoryRepository.TagMangaReadingHistory {
-        return ReadHistoryRepository.TagMangaReadingHistory(
+    private fun MangaTagReadingHistory.toHistory(): TagMangaReadingHistory {
+        return TagMangaReadingHistory(
             tagId = TagId(tagId.toInt()),
             tagName = tagName,
             tagPage = tagPage.toInt(),
@@ -578,8 +643,8 @@ class AndroidReadHistoryRepository(
         )
     }
 
-    private fun TagCatalogReadingHistory.toHistory(): ReadHistoryRepository.TagCatalogReadingHistory {
-        return ReadHistoryRepository.TagCatalogReadingHistory(
+    private fun TagCatalogReadingHistoryRow.toHistory(): TagCatalogReadingHistory {
+        return TagCatalogReadingHistory(
             tagId = TagId(tagId.toInt()),
             tagName = tagName,
             tagPage = tagPage.toInt(),
@@ -605,13 +670,17 @@ class AndroidReadHistoryRepository(
     override suspend fun getCombinedHistoryPage(
         page: Int,
         pageSize: Int
-    ): List<ReadHistoryRepository.AnyReadingHistory> {
+    ): List<AnyReadingHistory> {
         val offset = (page - 1).coerceAtLeast(0) * pageSize
         val windowSize = offset + pageSize
         val threads = loadThreadHistoryWindow(limit = windowSize)
         val tags = loadLatestTagCatalogHistoryWindow(limit = windowSize)
         val rss = loadLatestRssCatalogHistoryWindow(limit = windowSize)
-        return (threads + tags + rss)
+        return buildList {
+            addAll(threads)
+            addAll(tags)
+            addAll(rss)
+        }
             .sortedByDescending { it.lastVisitTime }
             .drop(offset)
             .take(pageSize)
@@ -624,41 +693,70 @@ class AndroidReadHistoryRepository(
     }
 
     override suspend fun getCombinedHistoryPageByFilter(
-        filter: ReadHistoryRepository.HistoryFilter,
+        filter: HistoryFilter,
         page: Int,
         pageSize: Int
-    ): List<ReadHistoryRepository.AnyReadingHistory> {
+    ): List<AnyReadingHistory> {
         val offset = (page - 1).coerceAtLeast(0) * pageSize
         return when (filter) {
-            ReadHistoryRepository.HistoryFilter.All -> getCombinedHistoryPage(page, pageSize)
-            is ReadHistoryRepository.HistoryFilter.Forum -> queries.getPageByForumId(
+            HistoryFilter.All -> getCombinedHistoryPage(page, pageSize)
+            is HistoryFilter.Forum -> queries.getPageByForumId(
                 filter.forumId.value.toLong(),
                 pageSize.toLong(),
                 offset.toLong(),
             ).executeAsList().map { it.toHistory() }
-            ReadHistoryRepository.HistoryFilter.Tag -> loadLatestTagCatalogHistoryWindow(limit = offset + pageSize)
+            HistoryFilter.Tag -> loadLatestTagCatalogHistoryWindow(limit = offset + pageSize)
                 .drop(offset)
                 .take(pageSize)
-            ReadHistoryRepository.HistoryFilter.Rss -> loadLatestRssCatalogHistoryWindow(limit = offset + pageSize)
+            HistoryFilter.Rss -> loadLatestRssCatalogHistoryWindow(limit = offset + pageSize)
                 .drop(offset)
                 .take(pageSize)
         }
     }
 
-    override suspend fun getCombinedHistoryCountByFilter(filter: ReadHistoryRepository.HistoryFilter): Long {
+    override suspend fun getCombinedHistoryCountByFilter(filter: HistoryFilter): Long {
         return when (filter) {
-            ReadHistoryRepository.HistoryFilter.All -> getCombinedHistoryCount()
-            is ReadHistoryRepository.HistoryFilter.Forum -> queries.countByForumId(filter.forumId.value.toLong()).executeAsOne()
-            ReadHistoryRepository.HistoryFilter.Tag -> queries.countLatestTags().executeAsOne()
-            ReadHistoryRepository.HistoryFilter.Rss -> queries.countLatestRss().executeAsOne()
+            HistoryFilter.All -> getCombinedHistoryCount()
+            is HistoryFilter.Forum -> queries.countByForumId(filter.forumId.value.toLong()).executeAsOne()
+            HistoryFilter.Tag -> queries.countLatestTags().executeAsOne()
+            HistoryFilter.Rss -> queries.countLatestRss().executeAsOne()
         }
     }
 
-    override suspend fun getCombinedHistoryFilterCounts(): List<ReadHistoryRepository.HistoryFilterCount> {
+    override suspend fun getCombinedHistoryPageByFilters(
+        filters: Set<HistoryFilter>,
+        page: Int,
+        pageSize: Int,
+    ): List<AnyReadingHistory> {
+        val normalized = filters.filterNot { it == HistoryFilter.All }.toSet()
+        if (normalized.isEmpty()) return getCombinedHistoryPage(page, pageSize)
+        val offset = (page - 1).coerceAtLeast(0) * pageSize
+        val perFilterLimit = offset + pageSize
+        val items = mutableListOf<AnyReadingHistory>()
+        for (filter in normalized) {
+            items += getCombinedHistoryPageByFilter(filter, page = 1, pageSize = perFilterLimit)
+        }
+        return items
+            .sortedByDescending { it.lastVisitTime }
+            .drop(offset)
+            .take(pageSize)
+    }
+
+    override suspend fun getCombinedHistoryCountByFilters(filters: Set<HistoryFilter>): Long {
+        val normalized = filters.filterNot { it == HistoryFilter.All }.toSet()
+        if (normalized.isEmpty()) return getCombinedHistoryCount()
+        var total = 0L
+        for (filter in normalized) {
+            total += getCombinedHistoryCountByFilter(filter)
+        }
+        return total
+    }
+
+    override suspend fun getCombinedHistoryFilterCounts(): List<HistoryFilterCount> {
         val forumCounts = queries.getForumCounts().executeAsList().map { row ->
             val forumId = row.forumId
-            ReadHistoryRepository.HistoryFilterCount(
-                filter = ReadHistoryRepository.HistoryFilter.Forum(ForumId(forumId.toInt())),
+            HistoryFilterCount(
+                filter = HistoryFilter.Forum(ForumId(forumId.toInt())),
                 label = row.forumName?.takeIf { it.isNotBlank() } ?: "Forum $forumId",
                 count = row.count,
             )
@@ -667,8 +765,8 @@ class AndroidReadHistoryRepository(
         val rssCount = queries.countLatestRss().executeAsOne()
         return buildList {
             add(
-                ReadHistoryRepository.HistoryFilterCount(
-                    filter = ReadHistoryRepository.HistoryFilter.All,
+                HistoryFilterCount(
+                    filter = HistoryFilter.All,
                     label = i18n("全部"),
                     count = getCombinedHistoryCount(),
                 )
@@ -676,8 +774,8 @@ class AndroidReadHistoryRepository(
             addAll(forumCounts)
             if (tagCount > 0L) {
                 add(
-                    ReadHistoryRepository.HistoryFilterCount(
-                        filter = ReadHistoryRepository.HistoryFilter.Tag,
+                    HistoryFilterCount(
+                        filter = HistoryFilter.Tag,
                         label = "Tag",
                         count = tagCount,
                     )
@@ -685,8 +783,8 @@ class AndroidReadHistoryRepository(
             }
             if (rssCount > 0L) {
                 add(
-                    ReadHistoryRepository.HistoryFilterCount(
-                        filter = ReadHistoryRepository.HistoryFilter.Rss,
+                    HistoryFilterCount(
+                        filter = HistoryFilter.Rss,
                         label = "RSS",
                         count = rssCount,
                     )
@@ -699,13 +797,17 @@ class AndroidReadHistoryRepository(
         query: String,
         page: Int,
         pageSize: Int
-    ): List<ReadHistoryRepository.AnyReadingHistory> {
+    ): List<AnyReadingHistory> {
         val offset = (page - 1).coerceAtLeast(0) * pageSize
         val windowSize = offset + pageSize
         val threads = loadThreadHistoryWindow(query, windowSize)
         val tags = loadLatestTagCatalogHistoryWindow(query, windowSize)
         val rss = loadLatestRssCatalogHistoryWindow(query, windowSize)
-        return (threads + tags + rss)
+        return buildList {
+            addAll(threads)
+            addAll(tags)
+            addAll(rss)
+        }
             .sortedByDescending { it.lastVisitTime }
             .drop(offset)
             .take(pageSize)
@@ -717,28 +819,28 @@ class AndroidReadHistoryRepository(
             queries.countLatestRssByName(query).executeAsOne()
     }
 
-    override suspend fun deleteCombinedHistoryBatch(items: List<ReadHistoryRepository.AnyReadingHistory>) {
+    override suspend fun deleteCombinedHistoryBatch(items: List<AnyReadingHistory>) {
         deleteCombinedHistoryBatchSynchronously(items)
     }
 
-    override fun deleteCombinedHistoryBatchSynchronously(items: List<ReadHistoryRepository.AnyReadingHistory>) {
-        val mangaTagIds = items.filterIsInstance<ReadHistoryRepository.TagMangaReadingHistory>()
+    override fun deleteCombinedHistoryBatchSynchronously(items: List<AnyReadingHistory>) {
+        val mangaTagIds = items.filterIsInstance<TagMangaReadingHistory>()
             .map { it.tagId.value.toLong() }.distinct()
-        val tagCatalogIds = items.filterIsInstance<ReadHistoryRepository.TagCatalogReadingHistory>()
+        val tagCatalogIds = items.filterIsInstance<TagCatalogReadingHistory>()
             .map { it.tagId.value.toLong() }.distinct()
-        val rssSearchIds = items.filterIsInstance<ReadHistoryRepository.RssSearchReadingHistory>()
+        val rssSearchIds = items.filterIsInstance<RssSearchReadingHistory>()
             .map { it.subscriptionId }.distinct()
-        val rssCatalogIds = items.filterIsInstance<ReadHistoryRepository.RssCatalogReadingHistory>()
+        val rssCatalogIds = items.filterIsInstance<RssCatalogReadingHistory>()
             .map { it.subscriptionId }.distinct()
 
-        items.filterIsInstance<ReadHistoryRepository.ThreadReadingHistory>().forEach { item ->
+        items.filterIsInstance<ThreadReadingHistory>().forEach { item ->
             queries.deleteByThreadKey(
                 threadId = item.threadId.value.toLong(),
                 threadType = item.threadType.name,
                 authorId = item.authorId?.value?.toLong() ?: 0L
             )
         }
-        items.filterIsInstance<ReadHistoryRepository.ImageReadingHistory>().forEach {
+        items.filterIsInstance<ImageReadingHistory>().forEach {
             imageQueries.deleteByPostId(it.postId.value.toLong())
         }
         if (mangaTagIds.isNotEmpty()) mangaTagQueries.deleteByTagIds(mangaTagIds)
@@ -761,7 +863,7 @@ class AndroidReadHistoryRepository(
     }
 
     override suspend fun getAllImageHistoryForSync() = imageQueries.getAll().executeAsList().map {
-        ReadHistoryRepository.ImageReadingHistory(
+        ImageReadingHistory(
             postId = PostId(it.postId.toInt()),
             threadId = ThreadId(it.threadId.toInt()),
             pageIndex = it.pageIndex.toInt(),
@@ -801,11 +903,11 @@ class AndroidReadHistoryRepository(
     override suspend fun getReadingDurationDays(
         startDateKey: String,
         endDateKey: String,
-    ): List<ReadHistoryRepository.ReadingDurationDay> {
+    ): List<ReadingDurationDay> {
         return readingTimeQueries.getRange(startDateKey, endDateKey)
             .executeAsList()
             .map {
-                ReadHistoryRepository.ReadingDurationDay(
+                ReadingDurationDay(
                     dateKey = it.dateKey,
                     durationMillis = it.durationMillis,
                 )
@@ -819,7 +921,7 @@ class AndroidReadHistoryRepository(
     private fun loadThreadHistoryWindow(
         query: String? = null,
         limit: Int,
-    ): List<ReadHistoryRepository.ThreadReadingHistory> {
+    ): List<ThreadReadingHistory> {
         if (limit <= 0) return emptyList()
         val rows = if (query.isNullOrBlank()) {
             queries.getPage(limit.toLong(), 0L).executeAsList()
@@ -832,7 +934,7 @@ class AndroidReadHistoryRepository(
     private fun loadLatestTagCatalogHistoryWindow(
         query: String? = null,
         limit: Int,
-    ): List<ReadHistoryRepository.AnyReadingHistory> {
+    ): List<AnyReadingHistory> {
         if (limit <= 0) return emptyList()
         var sqlLimit = limit.toLong()
         while (true) {
@@ -861,7 +963,7 @@ class AndroidReadHistoryRepository(
     private fun loadLatestRssCatalogHistoryWindow(
         query: String? = null,
         limit: Int,
-    ): List<ReadHistoryRepository.AnyReadingHistory> {
+    ): List<AnyReadingHistory> {
         if (limit <= 0) return emptyList()
         var sqlLimit = limit.toLong()
         while (true) {
@@ -888,8 +990,8 @@ class AndroidReadHistoryRepository(
     }
 
 
-    private fun loadAllThreadHistory(query: String? = null): List<ReadHistoryRepository.ThreadReadingHistory> {
-        val histories = mutableListOf<ReadHistoryRepository.ThreadReadingHistory>()
+    private fun loadAllThreadHistory(query: String? = null): List<ThreadReadingHistory> {
+        val histories = mutableListOf<ThreadReadingHistory>()
         var offset = 0L
 
         while (true) {
@@ -908,8 +1010,8 @@ class AndroidReadHistoryRepository(
         return histories
     }
 
-    private fun loadAllTagHistory(query: String? = null): List<ReadHistoryRepository.TagMangaReadingHistory> {
-        val histories = mutableListOf<ReadHistoryRepository.TagMangaReadingHistory>()
+    private fun loadAllTagHistory(query: String? = null): List<TagMangaReadingHistory> {
+        val histories = mutableListOf<TagMangaReadingHistory>()
         var offset = 0L
 
         while (true) {
@@ -928,8 +1030,8 @@ class AndroidReadHistoryRepository(
         return histories
     }
 
-    private fun loadAllTagCatalogHistory(query: String? = null): List<ReadHistoryRepository.TagCatalogReadingHistory> {
-        val histories = mutableListOf<ReadHistoryRepository.TagCatalogReadingHistory>()
+    private fun loadAllTagCatalogHistory(query: String? = null): List<TagCatalogReadingHistory> {
+        val histories = mutableListOf<TagCatalogReadingHistory>()
         var offset = 0L
 
         while (true) {
@@ -948,12 +1050,12 @@ class AndroidReadHistoryRepository(
         return histories
     }
 
-    private fun loadLatestTagCatalogHistory(query: String? = null): List<ReadHistoryRepository.AnyReadingHistory> {
+    private fun loadLatestTagCatalogHistory(query: String? = null): List<AnyReadingHistory> {
         return (loadAllTagHistory(query) + loadAllTagCatalogHistory(query)).latestByCatalogKey()
     }
 
-    private fun loadAllRssSearchHistory(query: String? = null): List<ReadHistoryRepository.RssSearchReadingHistory> {
-        val histories = mutableListOf<ReadHistoryRepository.RssSearchReadingHistory>()
+    private fun loadAllRssSearchHistory(query: String? = null): List<RssSearchReadingHistory> {
+        val histories = mutableListOf<RssSearchReadingHistory>()
         var offset = 0L
 
         while (true) {
@@ -972,8 +1074,8 @@ class AndroidReadHistoryRepository(
         return histories
     }
 
-    private fun loadAllRssCatalogHistory(query: String? = null): List<ReadHistoryRepository.RssCatalogReadingHistory> {
-        val histories = mutableListOf<ReadHistoryRepository.RssCatalogReadingHistory>()
+    private fun loadAllRssCatalogHistory(query: String? = null): List<RssCatalogReadingHistory> {
+        val histories = mutableListOf<RssCatalogReadingHistory>()
         var offset = 0L
 
         while (true) {
@@ -992,21 +1094,37 @@ class AndroidReadHistoryRepository(
         return histories
     }
 
-    private fun loadLatestRssCatalogHistory(query: String? = null): List<ReadHistoryRepository.AnyReadingHistory> {
+    private fun loadLatestRssCatalogHistory(query: String? = null): List<AnyReadingHistory> {
         return (loadAllRssSearchHistory(query) + loadAllRssCatalogHistory(query)).latestByCatalogKey()
     }
 
-    private fun List<ReadHistoryRepository.AnyReadingHistory>.latestByCatalogKey(): List<ReadHistoryRepository.AnyReadingHistory> {
+    private fun List<AnyReadingHistory>.latestByCatalogKey(): List<AnyReadingHistory> {
         return groupBy { history ->
             when (history) {
-                is ReadHistoryRepository.TagMangaReadingHistory -> "tag:${history.tagId.value}"
-                is ReadHistoryRepository.TagCatalogReadingHistory -> "tag:${history.tagId.value}"
-                is ReadHistoryRepository.RssSearchReadingHistory -> "rss:${history.subscriptionId}"
-                is ReadHistoryRepository.RssCatalogReadingHistory -> "rss:${history.subscriptionId}"
+                is TagMangaReadingHistory -> "tag:${history.tagId.value}"
+                is TagCatalogReadingHistory -> "tag:${history.tagId.value}"
+                is RssSearchReadingHistory -> "rss:${history.subscriptionId}"
+                is RssCatalogReadingHistory -> "rss:${history.subscriptionId}"
                 else -> "other:${history.lastVisitTime}"
             }
         }.values
-            .mapNotNull { it.maxByOrNull(ReadHistoryRepository.AnyReadingHistory::lastVisitTime) }
+            .mapNotNull { it.maxByOrNull(AnyReadingHistory::lastVisitTime) }
             .sortedByDescending { it.lastVisitTime }
+    }
+}
+
+// Legacy writes may reuse the same millisecond as a precise position. Never attach that older detail to the new row.
+internal fun Database.storeTextPositionDetail(tid: Long, type: String, scope: Long, origin: String,
+    at: Long, author: Long?, source: String?, occurrence: Long?) {
+    if (author == null) readingHistoryQueries.clearTextAnchorAt(tid, type, scope, origin, at)
+    else readingHistoryQueries.saveTextAnchor(tid, type, scope, origin, at, author, source, occurrence)
+}
+
+internal fun Database.storeImagePositionDetail(pid: Long, at: Long, floor: Long?, source: String?,
+    occurrence: Long?, page: Long?, author: Long?) {
+    if (floor != null && source != null && occurrence != null && page != null) {
+        imageReadingHistoryQueries.saveAnchor(pid, at, floor, source, occurrence, page, author)
+    } else {
+        imageReadingHistoryQueries.clearAnchorAt(pid, at)
     }
 }

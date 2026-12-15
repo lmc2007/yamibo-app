@@ -10,15 +10,17 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import me.thenano.yamibo.yamibo_app.Database
-import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository
-import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
 import me.thenano.yamibo.yamibo_app.LocalChapterState
+import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository
+import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.Entry
+import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.ProgressUpdate
 import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncMutationRecorder
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncScalarSettingsProjection
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncService
 import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
 import me.thenano.yamibo.yamibo_app.store.appsync.LocalSyncOperationDraft
+import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
 
 class ChapterStateRepositoryImpl internal constructor(
     private val db: Database,
@@ -34,28 +36,28 @@ class ChapterStateRepositoryImpl internal constructor(
     private val queries = db.localChapterStateQueries
 
     override suspend fun getEntry(
-        targetType: ChapterStateRepository.TargetType,
+        targetType: TargetType,
         parentId: Long,
         targetId: Long,
-    ): ChapterStateRepository.Entry? = withContext(Dispatchers.IO) {
+    ): Entry? = withContext(Dispatchers.IO) {
         queries.getByTarget(targetType.name, parentId, targetId).executeAsOneOrNull()?.toEntry()
     }
 
     override suspend fun getEntriesByParent(
-        targetType: ChapterStateRepository.TargetType,
+        targetType: TargetType,
         parentId: Long,
-    ): List<ChapterStateRepository.Entry> = withContext(Dispatchers.IO) {
+    ): List<Entry> = withContext(Dispatchers.IO) {
         queries.getByParent(targetType.name, parentId).executeAsList().map { it.toEntry() }
     }
 
-    override suspend fun getAllEntries(): List<ChapterStateRepository.Entry> = withContext(Dispatchers.IO) {
+    override suspend fun getAllEntries(): List<Entry> = withContext(Dispatchers.IO) {
         queries.getAll().executeAsList().map { it.toEntry() }
     }
 
     override fun observeEntriesByParent(
-        targetType: ChapterStateRepository.TargetType,
+        targetType: TargetType,
         parentId: Long,
-    ): Flow<Map<Long, ChapterStateRepository.Entry>> =
+    ): Flow<Map<Long, Entry>> =
         queries.getByParent(targetType.name, parentId)
             .asFlow()
             // The background sync worker commits through a separate SQLite driver.
@@ -65,7 +67,7 @@ class ChapterStateRepositoryImpl internal constructor(
             .distinctUntilChanged()
 
     override suspend fun upsertProgress(
-        targetType: ChapterStateRepository.TargetType,
+        targetType: TargetType,
         parentId: Long,
         targetId: Long,
         title: String,
@@ -74,7 +76,7 @@ class ChapterStateRepositoryImpl internal constructor(
         lastPageIndex: Int?,
         totalPages: Int?,
     ): Unit = withContext(Dispatchers.IO) {
-        applyUpdates(listOf(ChapterStateRepository.ProgressUpdate(
+        applyUpdates(listOf(ProgressUpdate(
             targetType, parentId, targetId, title, progressPercent, read, lastPageIndex, totalPages,
         )))
     }
@@ -98,10 +100,11 @@ class ChapterStateRepositoryImpl internal constructor(
         }
     }
 
-    override suspend fun applyProgressUpdates(updates: List<ChapterStateRepository.ProgressUpdate>) =
+    override suspend fun applyProgressUpdates(updates: List<ProgressUpdate>) =
         withContext(Dispatchers.IO) { applyUpdates(updates) }
 
-    private fun applyUpdates(updates: List<ChapterStateRepository.ProgressUpdate>) {
+    private fun applyUpdates(updates: List<ProgressUpdate>) {
+        if (updates.isEmpty()) return
         db.transaction {
             val drafts = mutableListOf<LocalSyncOperationDraft>()
             updates.forEach { update ->
@@ -161,9 +164,9 @@ class ChapterStateRepositoryImpl internal constructor(
         else activeRecorder.recordBatch(drafts) { mutation() }
     }
 
-    private fun LocalChapterState.toEntry(): ChapterStateRepository.Entry {
-        return ChapterStateRepository.Entry(
-            targetType = ChapterStateRepository.TargetType.fromStorage(targetType),
+    private fun LocalChapterState.toEntry(): Entry {
+        return Entry(
+            targetType = TargetType.entries.firstOrNull { it.name == targetType } ?: TargetType.ThreadPost,
             parentId = parentId,
             targetId = targetId,
             title = title,

@@ -1,48 +1,54 @@
 package me.thenano.yamibo.yamibo_app.repository.backup
 
-import me.thenano.yamibo.yamibo_app.repository.storeImagePositionDetail
-import me.thenano.yamibo.yamibo_app.repository.storeTextPositionDetail
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import me.thenano.yamibo.yamibo_app.Database
 import me.thenano.yamibo.yamibo_app.i18n.i18n
 import me.thenano.yamibo.yamibo_app.repository.BackupRepository
-import me.thenano.yamibo.yamibo_app.repository.FavoriteUpdateRepository.TargetMode
 import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType
-import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterSyncKey
-import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterSyncValue
-import me.thenano.yamibo.yamibo_app.repository.chapterstate.encodeChapterSetting
-import me.thenano.yamibo.yamibo_app.repository.chapterstate.clearChapterProjection
-import me.thenano.yamibo.yamibo_app.repository.chapterstate.projectChapterSetting
-import me.thenano.yamibo.yamibo_app.repository.contentcover.contentCoverPreferenceSyncSnapshot
-import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteStoreRepositoryImpl
-import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteStoreRevision
-import me.thenano.yamibo.yamibo_app.repository.settings.core.*
-import me.thenano.yamibo.yamibo_app.repository.settings.enumerateForumReadingModes
-import me.thenano.yamibo.yamibo_app.repository.settings.imageReaderModeSyncSnapshot
-import me.thenano.yamibo.yamibo_app.repository.forum.SmartComicSyncKey
-import me.thenano.yamibo.yamibo_app.repository.forum.SmartComicSyncPosition
-import me.thenano.yamibo.yamibo_app.repository.forum.saveSmartComicPosition
-import me.thenano.yamibo.yamibo_app.repository.forum.smartComicAccountBinding
-import me.thenano.yamibo.yamibo_app.repository.forum.smartComicProgressSyncSnapshot
-import me.thenano.yamibo.yamibo_app.store.settings.SettingsStore
-import me.thenano.yamibo.yamibo_app.util.time.currentLocalDateKeyAt
-import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
-import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncIdentityGenerator
-import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncPortabilityPolicy
+import me.thenano.yamibo.yamibo_app.repository.FavoriteUpdateRepository.TargetMode
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncMutationRecorder
+import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncPortabilityPolicy
 import me.thenano.yamibo.yamibo_app.repository.appsync.OperationRecordingSettingsStore
-import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
-import me.thenano.yamibo.yamibo_app.repository.rss.rssSyncReferenceId
-import me.thenano.yamibo.yamibo_app.repository.rss.RSS_SUBSCRIPTION_DOMAIN
-import me.thenano.yamibo.yamibo_app.repository.rss.toSyncDraft
 import me.thenano.yamibo.yamibo_app.repository.appsync.engine.AppSyncBulkDeletePolicy
 import me.thenano.yamibo.yamibo_app.repository.appsync.engine.BackupSnapshotMigrationPlanner
 import me.thenano.yamibo.yamibo_app.repository.appsync.engine.toSyncDraft
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncDomainId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncEntityId
+import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncIdentityGenerator
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKind
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterSyncKey
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterSyncValue
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.clearChapterProjection
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.encodeChapterSetting
+import me.thenano.yamibo.yamibo_app.repository.chapterstate.projectChapterSetting
+import me.thenano.yamibo.yamibo_app.repository.contentcover.contentCoverPreferenceSyncSnapshot
+import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteStoreRepositoryImpl
+import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteStoreRevision
+import me.thenano.yamibo.yamibo_app.repository.forum.SmartComicSyncKey
+import me.thenano.yamibo.yamibo_app.repository.forum.SmartComicSyncPosition
+import me.thenano.yamibo.yamibo_app.repository.forum.saveSmartComicPosition
+import me.thenano.yamibo.yamibo_app.repository.forum.smartComicAccountBinding
+import me.thenano.yamibo.yamibo_app.repository.forum.smartComicProgressSyncSnapshot
+import me.thenano.yamibo.yamibo_app.repository.readhistory.storeImagePositionDetail
+import me.thenano.yamibo.yamibo_app.repository.readhistory.storeTextPositionDetail
+import me.thenano.yamibo.yamibo_app.repository.rss.RSS_SUBSCRIPTION_DOMAIN
+import me.thenano.yamibo.yamibo_app.repository.rss.rssSearchSubscriptionSyncId
+import me.thenano.yamibo.yamibo_app.repository.rss.rssSyncReferenceId
+import me.thenano.yamibo.yamibo_app.repository.rss.toSyncDraft
+import me.thenano.yamibo.yamibo_app.repository.settings.core.*
+import me.thenano.yamibo.yamibo_app.repository.settings.enumerateForumReadingModes
+import me.thenano.yamibo.yamibo_app.repository.settings.imageReaderModeSyncSnapshot
 import me.thenano.yamibo.yamibo_app.store.appsync.LocalSyncOperationDraft
+import me.thenano.yamibo.yamibo_app.store.settings.SettingsStore
+import me.thenano.yamibo.yamibo_app.util.time.currentLocalDateKeyAt
+import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
+
+internal enum class PortableSnapshotScope {
+    LocalBackup,
+    AppSync,
+}
 
 class BackupRepositoryImpl(
     private val db: Database,
@@ -82,13 +88,16 @@ class BackupRepositoryImpl(
     private val updateFidChoiceQueries = db.favoriteUpdateFidChoiceQueries
     private val updateCategoryChoiceQueries = db.favoriteUpdateCategoryChoiceQueries
 
+    private inline fun <T> backupResult(block: () -> T): Result<T> =
+        runCatching(block).onFailure { if (it is CancellationException) throw it }
+
     suspend fun createBackup(automatic: Boolean): Result<BackupRepository.BackupFileInfo> =
         createBackup(automatic = automatic, customName = null)
 
     override suspend fun createBackup(
         automatic: Boolean,
         customName: String?,
-    ): Result<BackupRepository.BackupFileInfo> = runCatching {
+    ): Result<BackupRepository.BackupFileInfo> = backupResult {
         val now = currentTimeMillis()
         val backup = createSnapshot(now, PortableSnapshotScope.LocalBackup, currentSmartComicOwner())
         val bytes = json.encodeToString(YamiboBackupFile.serializer(), backup).encodeToByteArray()
@@ -100,7 +109,7 @@ class BackupRepositoryImpl(
         written
     }
 
-    override suspend fun restoreBackup(sourceUri: String, mode: BackupRepository.RestoreMode): Result<BackupRepository.RestoreSummary> = runCatching {
+    override suspend fun restoreBackup(sourceUri: String, mode: BackupRepository.RestoreMode): Result<BackupRepository.RestoreSummary> = backupResult {
         val backupBytes = storageProvider.readBackupFile(sourceUri).getOrThrow()
         val backup = try {
             json.decodeFromString(YamiboBackupFile.serializer(), backupBytes.decodeToString())
@@ -118,7 +127,7 @@ class BackupRepositoryImpl(
     override suspend fun getBackupStorageBytes(): Long =
         storageProvider.getBackupStorageBytes()
 
-    override suspend fun cleanupAutoBackups(maxFiles: Int): Result<Int> = runCatching {
+    override suspend fun cleanupAutoBackups(maxFiles: Int): Result<Int> = backupResult {
         val keepCount = maxFiles.coerceIn(1, 10)
         val autoFiles = storageProvider.listBackupFiles()
             .filter { it.automatic }
@@ -132,7 +141,7 @@ class BackupRepositoryImpl(
         storageProvider.getSelectedFolderLabel()
 
     override suspend fun setSelectedFolder(uri: String): Result<Unit> =
-        storageProvider.setSelectedFolder(uri)
+        backupResult { storageProvider.setSelectedFolder(uri).getOrThrow() }
 
     internal fun createAppSyncSnapshot(smartComicOwner: Long?): YamiboBackupFile =
         createSnapshot(currentTimeMillis(), PortableSnapshotScope.AppSync, smartComicOwner)

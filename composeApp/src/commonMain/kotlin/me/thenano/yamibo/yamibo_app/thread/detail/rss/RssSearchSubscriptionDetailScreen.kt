@@ -1,31 +1,33 @@
 package me.thenano.yamibo.yamibo_app.thread.detail.rss
 
-import me.thenano.yamibo.yamibo_app.forum.rememberForumThreadOpener
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import coil3.compose.LocalPlatformContext
-import io.github.littlesurvival.YamiboForum
 import io.github.littlesurvival.core.YamiboResult
 import io.github.littlesurvival.dto.model.PageNav
 import io.github.littlesurvival.dto.model.ThreadSummary
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.thenano.yamibo.yamibo_app.*
 import me.thenano.yamibo.yamibo_app.components.theme.YamiboTheme
 import me.thenano.yamibo.yamibo_app.favorite.*
+import me.thenano.yamibo.yamibo_app.feedback.AppFeedbackDuration
+import me.thenano.yamibo.yamibo_app.forum.rememberForumThreadOpener
 import me.thenano.yamibo.yamibo_app.i18n.i18n
 import me.thenano.yamibo.yamibo_app.navigation.LocalNavigator
 import me.thenano.yamibo.yamibo_app.profile.settings.ISettingsCategoryScreen
 import me.thenano.yamibo.yamibo_app.repository.*
 import me.thenano.yamibo.yamibo_app.repository.download.RssMangaChapterDownloadKey
+import me.thenano.yamibo.yamibo_app.task.AppTaskKey
+import me.thenano.yamibo.yamibo_app.thread.components.hasProgress
 import me.thenano.yamibo.yamibo_app.thread.detail.components.*
 import me.thenano.yamibo.yamibo_app.thread.detail.novel.components.ThreadErrorContent
 import me.thenano.yamibo.yamibo_app.thread.reader.IImageReaderScreen
@@ -95,13 +97,15 @@ fun RssSearchSubscriptionDetailScreen(
 
     val isMangaMode = appSettingsRepo.isMangaMode.state()
     val favoriteAddDownloadPromptEnabled = appSettingsRepo.favoriteAddDownloadPromptEnabled.state()
-    val longStripModeEnabled by imageReaderModeOverrideRepository
-        .observeRssLongStrip(subscriptionId)
-        .collectAsState(false)
+    val longStripModeEnabled by remember(imageReaderModeOverrideRepository, subscriptionId) {
+        imageReaderModeOverrideRepository.observeRssLongStrip(subscriptionId)
+    }.collectAsState(false)
     val coverKey = remember(subscriptionId) {
         ContentCoverRepository.Key(ContentCoverRepository.TargetType.RssSearch, subscriptionId)
     }
-    val canonicalCover by contentCoverRepository.observeCover(coverKey).collectAsState(null)
+    val canonicalCover by remember(contentCoverRepository, coverKey) {
+        contentCoverRepository.observeCover(coverKey)
+    }.collectAsState(null)
 
     fun rssMangaKey(thread: ThreadSummary): RssMangaChapterDownloadKey =
         RssMangaChapterDownloadKey(subscriptionId, thread.tid.value, thread.author?.uid?.value)
@@ -124,7 +128,7 @@ fun RssSearchSubscriptionDetailScreen(
 
     fun launchDownloadTask(action: String, operation: suspend () -> Unit) {
         appTaskManager.launch(
-            key = me.thenano.yamibo.yamibo_app.task.AppTaskKey("download:rss:$subscriptionId:$action"),
+            key = AppTaskKey("download:rss:$subscriptionId:$action"),
             operation = operation,
         )
     }
@@ -202,8 +206,12 @@ fun RssSearchSubscriptionDetailScreen(
 
     LaunchedEffect(subscriptionId, favoriteRefreshToken, canonicalCover?.resolvedUrl, state) {
         refreshFavoriteState()
-        runCatching { favoriteRepository.syncFavoriteMetadata(favoriteTarget()) }
-            .onFailure { Logger.w("RssSearchSubscriptionDetailScreen", "Failed to sync favorite metadata subscriptionId=$subscriptionId", it) }
+        try {
+            favoriteRepository.syncFavoriteMetadata(favoriteTarget())
+        } catch (error: Throwable) {
+            if (error is CancellationException) throw error
+            Logger.w("RssSearchSubscriptionDetailScreen", "Failed to sync favorite metadata subscriptionId=$subscriptionId", error)
+        }
     }
 
     fun navigateToThread(thread: ThreadSummary, threads: List<ThreadSummary>, pageNav: PageNav?) {
@@ -482,7 +490,7 @@ fun RssSearchSubscriptionDetailScreen(
                 scope.launch {
                     detailNoteRepository.deleteNote(DetailNoteRepository.TargetType.RssSearch, subscriptionId)
                     reloadNote()
-                    feedbackController.post(i18n("已刪除筆記"), duration = me.thenano.yamibo.yamibo_app.feedback.AppFeedbackDuration.Short)
+                    feedbackController.post(i18n("已刪除筆記"), duration = AppFeedbackDuration.Short)
                 }
             },
         )

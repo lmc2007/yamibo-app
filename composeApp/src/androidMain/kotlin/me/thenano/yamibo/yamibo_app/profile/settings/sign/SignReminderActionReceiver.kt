@@ -58,10 +58,11 @@ class SignReminderActionReceiver : BroadcastReceiver() {
         // and write through the canonical settings store without starting a network sync here.
         DatabaseFactory(context).createDriver().use { driver ->
             val db = Database(driver)
+            val cookieStore = AndroidCookieStore(context)
             val auth = AndroidAuthRepository(
-                AndroidCookieStore(context),
+                cookieStore,
                 AndroidUserStore(context),
-                AndroidYamiboClientProvider.get(context),
+                AndroidYamiboClientProvider.get(cookieStore),
             )
             val appSync = AppSyncService.createIfAvailable(db, rawSettings, auth)
             val settings = AppSettingsRepository(appSync.operationRecordingSettingsStore(db, rawSettings))

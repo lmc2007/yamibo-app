@@ -93,8 +93,10 @@ import me.thenano.yamibo.yamibo_app.task.AppTaskManager
 import me.thenano.yamibo.yamibo_app.util.state
 import me.thenano.yamibo.yamibo_app.util.time.currentLocalDateKey
 import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
+import kotlin.time.Duration.Companion.milliseconds
 
 internal val showSignWebViewTrigger = mutableStateOf(false)
+internal val LocalScreenVisibility = staticCompositionLocalOf<MutableTransitionState<Boolean>?> { null }
 private const val APP_FEEDBACK_Z_INDEX = Float.MAX_VALUE
 
 @Composable
@@ -142,11 +144,7 @@ fun HomeScreenContent(
 fun App() {
     val errorMessages = LocalForumErrorMessageResolver.current
     val downloads = LocalDownloadRepository.current
-    DisposableEffect(downloads) {
-        ArchivedImageFetcher.downloads.value = downloads
-        onDispose { ArchivedImageFetcher.downloads.compareAndSet(downloads, null) }
-    }
-    val imageLoaderFactory = remember {
+    val imageLoaderFactory = remember(downloads) {
         { context: PlatformContext ->
             ImageLoader.Builder(context)
                 .memoryCache {
@@ -161,7 +159,7 @@ fun App() {
                         httpClient = { HttpClientFactory.create() },
                         concurrentRequestStrategy = { coil3.network.DeDupeConcurrentRequestStrategy() },
                     ))
-                    add(ArchivedImageFetcher)
+                    add(ArchivedImageFetcher(downloads))
                     add(SvgDecoder.Factory())
                 }
                 .build()
@@ -186,12 +184,11 @@ fun App() {
     val appSettingsRepository = LocalAppSettingsRepository.current
     LaunchedEffect(diskCacheFactory) {
         if (appSettingsRepository.clearCacheOnAppLaunch.getValue()) {
-            delay(1_200)
+            delay(1_200.milliseconds)
             try {
                 diskCacheFactory.clearAllCache()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
             } catch (error: Exception) {
+                if (error is CancellationException) throw error
                 Logger.e("App", "Failed to clear caches on launch", error)
             }
         }
@@ -219,7 +216,7 @@ fun App() {
     val pushSequence = navigator.pushSequence
     var completedPushSequence by remember(navigator) { mutableLongStateOf(pushSequence) }
     val signReminder = rememberSaveable(
-        saver = Saver<LaunchSignReminderState, Boolean>(
+        saver = Saver(
             save = { it.suppressed },
             restore = { LaunchSignReminderState(it) },
         ),
@@ -333,8 +330,10 @@ fun App() {
                                     .blockPointerPassthrough(isTop || isPopping)
                                     .zIndex(index.toFloat())
                             ) {
-                                SystemBarsScope(active = active) {
-                                    navigatable.Content()
+                                CompositionLocalProvider(LocalScreenVisibility provides visibleState) {
+                                    SystemBarsScope(active = active) {
+                                        navigatable.Content()
+                                    }
                                 }
                             }
                         }

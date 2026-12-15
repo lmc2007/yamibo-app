@@ -1,24 +1,26 @@
 package me.thenano.yamibo.yamibo_app.repository.appsync.engine
 
-import me.thenano.yamibo.yamibo_app.repository.rss.toSyncDraft
-import me.thenano.yamibo.yamibo_app.repository.rss.rssSyncReferenceId
-import me.thenano.yamibo.yamibo_app.repository.backup.identityForTarget
-import me.thenano.yamibo.yamibo_app.repository.appsync.withReaderAnchorFields
+import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType
+import me.thenano.yamibo.yamibo_app.repository.appsync.appSyncThreadCoverOrNull
+import me.thenano.yamibo.yamibo_app.repository.appsync.isAppSyncLocalOnlySetting
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncDomainId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncEntityId
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKind
-import me.thenano.yamibo.yamibo_app.repository.appsync.appSyncThreadCoverOrNull
-import me.thenano.yamibo.yamibo_app.repository.appsync.isAppSyncLocalOnlySetting
+import me.thenano.yamibo.yamibo_app.repository.appsync.withReaderAnchorFields
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupBookMark
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupDetailNote
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteItem
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteUpdates
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupReadingState
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupReadingTimeStat
+import me.thenano.yamibo.yamibo_app.repository.backup.BackupSettingType
 import me.thenano.yamibo.yamibo_app.repository.backup.YamiboBackupFile
-import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository.TargetType
+import me.thenano.yamibo.yamibo_app.repository.backup.identityForTarget
 import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterSyncKey
 import me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterSyncValue
 import me.thenano.yamibo.yamibo_app.repository.chapterstate.draft
+import me.thenano.yamibo.yamibo_app.repository.rss.rssSyncReferenceId
+import me.thenano.yamibo.yamibo_app.repository.rss.toSyncDraft
 import me.thenano.yamibo.yamibo_app.store.appsync.LocalSyncOperationDraft
 
 internal data class BackupSnapshotMigrationPlan(
@@ -363,17 +365,17 @@ internal class BackupSnapshotMigrationPlanner {
         return BackupSnapshotMigrationPlan(drafts, skippedOrphanRssHistoryCount)
     }
 
-    private fun me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteItem.entityId() =
+    private fun BackupFavoriteItem.entityId() =
         "$targetType|$targetId|$authorId"
 
-    private fun me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteItem.identityFields() =
+    private fun BackupFavoriteItem.identityFields() =
         mapOf(
             "targetType" to targetType,
             "targetId" to targetId.toString(),
             "authorId" to authorId.toString(),
         )
 
-    private fun me.thenano.yamibo.yamibo_app.repository.backup.BackupFavoriteItem.fields() =
+    private fun BackupFavoriteItem.fields() =
         identityFields() + mapOf(
             "title" to title,
             "coverUrl" to coverUrl,
@@ -384,13 +386,13 @@ internal class BackupSnapshotMigrationPlanner {
             "lastFavoriteStatusUpdateAt" to lastFavoriteStatusUpdateAt.toString(),
         )
 
-    private fun me.thenano.yamibo.yamibo_app.repository.backup.BackupSettingType.serialName() =
+    private fun BackupSettingType.serialName() =
         when (this) {
-            me.thenano.yamibo.yamibo_app.repository.backup.BackupSettingType.Int -> "int"
-            me.thenano.yamibo.yamibo_app.repository.backup.BackupSettingType.Float -> "float"
-            me.thenano.yamibo.yamibo_app.repository.backup.BackupSettingType.Bool -> "bool"
-            me.thenano.yamibo.yamibo_app.repository.backup.BackupSettingType.String -> "string"
-            me.thenano.yamibo.yamibo_app.repository.backup.BackupSettingType.Enum -> "enum"
+            BackupSettingType.Int -> "int"
+            BackupSettingType.Float -> "float"
+            BackupSettingType.Bool -> "bool"
+            BackupSettingType.String -> "string"
+            BackupSettingType.Enum -> "enum"
         }
 
     private fun relation(domain: String, entityId: String, fields: Map<String, String?>) =

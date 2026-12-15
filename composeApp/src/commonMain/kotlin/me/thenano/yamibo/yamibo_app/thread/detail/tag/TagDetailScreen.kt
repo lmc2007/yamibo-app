@@ -1,5 +1,6 @@
 package me.thenano.yamibo.yamibo_app.thread.detail.tag
 
+import me.thenano.yamibo.yamibo_app.feedback.AppFeedbackDuration
 import me.thenano.yamibo.yamibo_app.forum.rememberForumThreadOpener
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -28,6 +29,8 @@ import me.thenano.yamibo.yamibo_app.navigation.LocalNavigator
 import me.thenano.yamibo.yamibo_app.profile.settings.ISettingsCategoryScreen
 import me.thenano.yamibo.yamibo_app.repository.*
 import me.thenano.yamibo.yamibo_app.repository.download.TagMangaChapterDownloadKey
+import me.thenano.yamibo.yamibo_app.task.AppTaskKey
+import me.thenano.yamibo.yamibo_app.thread.components.hasProgress
 import me.thenano.yamibo.yamibo_app.thread.detail.components.*
 import me.thenano.yamibo.yamibo_app.thread.detail.novel.components.ThreadErrorContent
 import me.thenano.yamibo.yamibo_app.thread.reader.IImageReaderScreen
@@ -99,7 +102,9 @@ internal fun TagDetailScreen(
     val imageReaderModeOverrideRepository = LocalImageReaderModeOverrideRepository.current
     val isMangaMode = appSettingsRepo.isMangaMode.state()
     val favoriteAddDownloadPromptEnabled = appSettingsRepo.favoriteAddDownloadPromptEnabled.state()
-    val longStripModeEnabled by imageReaderModeOverrideRepository.observeTagLongStrip(tagId).collectAsState(false)
+    val longStripModeEnabled by remember(imageReaderModeOverrideRepository, tagId) {
+        imageReaderModeOverrideRepository.observeTagLongStrip(tagId)
+    }.collectAsState(false)
     val stackSize = navigator.stack.size
 
     fun tagMangaKey(thread: ThreadSummary): TagMangaChapterDownloadKey {
@@ -119,7 +124,7 @@ internal fun TagDetailScreen(
 
     fun launchDownloadTask(action: String, operation: suspend () -> Unit) {
         appTaskManager.launch(
-            key = me.thenano.yamibo.yamibo_app.task.AppTaskKey("download:tag:${tagId.value}:$action"),
+            key = AppTaskKey("download:tag:${tagId.value}:$action"),
             operation = operation,
         )
     }
@@ -174,7 +179,9 @@ internal fun TagDetailScreen(
             tagId.value.toLong(),
         )
     }
-    val canonicalCover by contentCoverRepository.observeCover(coverKey).collectAsState(null)
+    val canonicalCover by remember(contentCoverRepository, coverKey) {
+        contentCoverRepository.observeCover(coverKey)
+    }.collectAsState(null)
     val coverUrl: () -> String? = { canonicalCover?.resolvedUrl ?: mangaTagHistory?.coverUrl ?: tagCatalogHistory?.coverUrl }
 
     suspend fun loadPage(page: Int) {
@@ -467,7 +474,7 @@ internal fun TagDetailScreen(
                                     else -> {
                                         feedbackController.post(
                                             message = i18n("重新整理標籤頁失敗：{}", i18n(errorMessages.resolve(result))),
-                                            duration = me.thenano.yamibo.yamibo_app.feedback.AppFeedbackDuration.Short,
+                                            duration = AppFeedbackDuration.Short,
                                         )
                                     }
                                 }
@@ -719,7 +726,7 @@ internal fun TagDetailScreen(
                     reloadNote()
                     feedbackController.post(
                         if (content.isBlank()) i18n("已刪除筆記") else i18n("已保存筆記"),
-                        duration = me.thenano.yamibo.yamibo_app.feedback.AppFeedbackDuration.Short,
+                        duration = AppFeedbackDuration.Short,
                     )
                 }
             },
@@ -731,7 +738,7 @@ internal fun TagDetailScreen(
                         targetId = tagId.value.toLong(),
                     )
                     reloadNote()
-                    feedbackController.post(i18n("已刪除筆記"), duration = me.thenano.yamibo.yamibo_app.feedback.AppFeedbackDuration.Short)
+                    feedbackController.post(i18n("已刪除筆記"), duration = AppFeedbackDuration.Short)
                 }
             },
         )
@@ -763,7 +770,7 @@ internal fun TagDetailScreen(
                     reloadThreadBookMarks()
                     feedbackController.post(
                         if (next) i18n("已新增書籤") else i18n("已移除書籤"),
-                        duration = me.thenano.yamibo.yamibo_app.feedback.AppFeedbackDuration.Short,
+                        duration = AppFeedbackDuration.Short,
                     )
                 }
             },
@@ -778,7 +785,7 @@ internal fun TagDetailScreen(
                         read = true,
                     )
                     reloadThreadChapterStates()
-                    feedbackController.post(i18n("已標為已讀"), duration = me.thenano.yamibo.yamibo_app.feedback.AppFeedbackDuration.Short)
+                    feedbackController.post(i18n("已標為已讀"), duration = AppFeedbackDuration.Short)
                 }
             },
             onMarkUnread = {
@@ -792,7 +799,7 @@ internal fun TagDetailScreen(
                         read = false,
                     )
                     reloadThreadChapterStates()
-                    feedbackController.post(i18n("已標為未讀"), duration = me.thenano.yamibo.yamibo_app.feedback.AppFeedbackDuration.Short)
+                    feedbackController.post(i18n("已標為未讀"), duration = AppFeedbackDuration.Short)
                 }
             },
             onClearHistory = {
@@ -813,7 +820,7 @@ internal fun TagDetailScreen(
                         tagCatalogHistory = null
                     }
                     reloadThreadChapterStates()
-                    feedbackController.post(i18n("已清除閱讀紀錄"), duration = me.thenano.yamibo.yamibo_app.feedback.AppFeedbackDuration.Short)
+                    feedbackController.post(i18n("已清除閱讀紀錄"), duration = AppFeedbackDuration.Short)
                 }
             },
             onDownloadChapter = {
@@ -852,7 +859,7 @@ internal fun TagDetailScreen(
                 actionThread = null
                 launchDownloadTask("clear:${thread.tid.value}") {
                     downloadRepository.clearTagMangaChapter(downloadKey)
-                    feedbackController.post(i18n("已清除此章下載"), duration = me.thenano.yamibo.yamibo_app.feedback.AppFeedbackDuration.Short)
+                    feedbackController.post(i18n("已清除此章下載"), duration = AppFeedbackDuration.Short)
                 }
             },
         )

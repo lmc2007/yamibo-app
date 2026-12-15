@@ -1,5 +1,6 @@
 ﻿package me.thenano.yamibo.yamibo_app.thread.reader.components.manga
 
+import me.thenano.yamibo.yamibo_app.SmartComicProgress
 import me.thenano.yamibo.yamibo_app.repository.settings.ReadingMode
 import androidx.compose.ui.text.style.TextAlign
 import me.thenano.yamibo.yamibo_app.components.controls.YamiboSmallActionButton
@@ -187,7 +188,7 @@ internal fun AnimatedVisibilityScope.TagCatalogPanel(
     currentTagPage: Int,
     currentThreadId: ThreadId?,
     chapterStates: Map<Long, ChapterStateRepository.Entry> = emptyMap(),
-    smartProgress: Map<Long, me.thenano.yamibo.yamibo_app.SmartComicProgress> = emptyMap(),
+    smartProgress: Map<Long, SmartComicProgress> = emptyMap(),
     onSetSmartChapterRead: ((ThreadSummary, Boolean) -> Unit)? = null,
     smartDescending: Boolean? = null,
     onReverse: () -> Unit = {},
@@ -236,7 +237,8 @@ internal fun AnimatedVisibilityScope.TagCatalogPanel(
 
     // Panel
     Box(
-        modifier = Modifier.fillMaxWidth(0.8f).fillMaxHeight()
+        modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
+            .fillMaxWidth(0.8f).fillMaxHeight()
             .animateEnterExit(
                 enter = slideInHorizontally(tween(250)) { -it } + fadeIn(tween(200)),
                 exit = slideOutHorizontally(tween(250)) { -it } + fadeOut(tween(200)),
@@ -380,7 +382,7 @@ private fun CatalogChapterRow(
     thread: ThreadSummary,
     isCurrentThread: Boolean,
     chapterState: ChapterStateRepository.Entry?,
-    comic: me.thenano.yamibo.yamibo_app.SmartComicProgress? = null,
+    comic: SmartComicProgress? = null,
     onLongPress: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {

@@ -41,10 +41,10 @@ fun ReaderScrollJumpButton(
     modifier: Modifier = Modifier,
 ) {
     val colors = YamiboTheme.colors
-    val buttonColors = colors.readerScrollJumpButtonColors()
-    val currentPointsDown = pointsDown()
+    val buttonColors = remember(colors) { colors.readerScrollJumpButtonColors() }
+    val down = pointsDown()
     val rotation by animateFloatAsState(
-        targetValue = if (currentPointsDown) 180f else 0f,
+        targetValue = if (down) 180f else 0f,
         label = "reader_scroll_jump_button_rotation",
     )
 
@@ -68,7 +68,7 @@ fun ReaderScrollJumpButton(
         ) {
             Icon(
                 imageVector = YamiboIcons.ChevronUp,
-                contentDescription = if (currentPointsDown) i18n("跳到底部") else i18n("跳到頂部"),
+                contentDescription = if (down) i18n("跳到底部") else i18n("跳到頂部"),
                 tint = buttonColors.icon,
                 modifier = Modifier
                     .size(24.dp)

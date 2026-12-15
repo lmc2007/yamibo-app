@@ -1,5 +1,6 @@
 ﻿package me.thenano.yamibo.yamibo_app.favorite
 
+import me.thenano.yamibo.yamibo_app.components.input.afterKeyboardDismiss
 import me.thenano.yamibo.yamibo_app.components.navigation.NavigationBackSymbol
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
@@ -30,6 +31,7 @@ import me.thenano.yamibo.yamibo_app.favorite.components.*
 import me.thenano.yamibo.yamibo_app.favorite.sync.FavoriteSyncStatusCard
 import me.thenano.yamibo.yamibo_app.i18n.i18n
 import me.thenano.yamibo.yamibo_app.i18n.localizedLabel
+import me.thenano.yamibo.yamibo_app.navigation.StatusBarScrollToTop
 import me.thenano.yamibo.yamibo_app.repository.FavoriteSyncRepository.FavoriteSyncState
 import me.thenano.yamibo.yamibo_app.repository.FavoriteStoreRepository
 import me.thenano.yamibo.yamibo_app.repository.FavoriteStoreRepository.FavoriteCollectionWithItems
@@ -115,8 +117,8 @@ internal fun FavoritePageContent(
                 FavoriteSearchTopBar(
                     query = searchQuery,
                     onQueryChange = onSearchQueryChange,
-                    onSearch = onSearchSubmit,
-                    onBack = onExitSearch,
+                    onSearch = afterKeyboardDismiss(onSearchSubmit),
+                    onBack = afterKeyboardDismiss(onExitSearch),
                 )
             }
             FavoritePageMode.Select -> {
@@ -336,7 +338,7 @@ internal fun FavoriteGridLayout(
     val gridState = gridStates.getOrPut(stateKey) { LazyGridState() }
     val staggeredGridState = staggeredGridStates.getOrPut(stateKey) { LazyStaggeredGridState() }
 
-    me.thenano.yamibo.yamibo_app.navigation.StatusBarScrollToTop {
+    StatusBarScrollToTop {
         when (favoriteGridMode) {
             FavoriteGridMode.FIXED_GRID -> gridState.scrollToItem(0)
             FavoriteGridMode.STAGGERED -> staggeredGridState.scrollToItem(0)

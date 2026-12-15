@@ -1,10 +1,23 @@
 package me.thenano.yamibo.yamibo_app.core.cache
 
+import io.github.littlesurvival.dto.value.ForumId
+import io.github.littlesurvival.dto.value.ThreadId
+import io.github.littlesurvival.dto.value.UserId
 import io.ktor.util.date.*
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.hours
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.serializer
 import me.thenano.yamibo.yamibo_app.Database
 import me.thenano.yamibo.yamibo_app.Logger
 import me.thenano.yamibo.yamibo_app.db.DatabaseFactory
@@ -26,6 +39,83 @@ data class CacheStorageBreakdown(
     val usages: List<CacheStorageUsage>,
 )
 
+@Serializable
+data class ThreadForumInfo(val fid: ForumId, val authorId: UserId? = null, val title: String = "", val isRedirect: Boolean = false) {
+    internal fun withKnownDetails(previous: ThreadForumInfo?): ThreadForumInfo = when {
+        previous == null || previous.isRedirect -> this
+        // A redirect tells us the old board. Keep an already known destination.
+        isRedirect -> if (previous.fid != fid) previous else this
+        previous.fid == fid -> copy(authorId = authorId ?: previous.authorId, title = title.ifBlank { previous.title })
+        else -> this
+    }
+}
+
+private val threadForumLifetime = 24.hours
+
+class ThreadForumIndex internal constructor(private val disk: DiskCache<ThreadForumInfo>) {
+    private data class Listed(val info: ThreadForumInfo, val seenAt: Long, val restored: Boolean)
+    private val lists = MutableStateFlow<Map<String, Map<ThreadId, Listed>>>(emptyMap())
+    private val diskMutex = Mutex()
+
+    fun rememberListed(scope: String, entries: Map<ThreadId, ThreadForumInfo>, restored: Boolean = false) {
+        if (entries.isEmpty()) return
+        val now = getTimeMillis()
+        lists.update { current ->
+            val topics = LinkedHashMap(current[scope].orEmpty())
+            for ((tid, info) in entries) {
+                if (tid.value <= 0 || info.fid.value <= 0) continue
+                val previous = topics[tid]?.takeIf { now - it.seenAt <= threadForumLifetime.inWholeMilliseconds }
+                if (restored && previous != null) continue
+                topics.remove(tid)
+                topics[tid] = Listed(info.withKnownDetails(previous?.info), now, restored)
+            }
+            while (topics.size > 256) topics.remove(topics.keys.first())
+            val scopes = LinkedHashMap(current)
+            scopes.remove(scope)
+            scopes[scope] = topics
+            if (scopes.size > 4) scopes.remove(scopes.keys.first())
+            scopes
+        }
+    }
+
+    private fun listed(scope: String, tid: ThreadId) = lists.value[scope]?.get(tid)
+        ?.takeIf { getTimeMillis() - it.seenAt <= threadForumLifetime.inWholeMilliseconds }
+
+    suspend fun get(scope: String, tid: ThreadId): ThreadForumInfo? {
+        listed(scope, tid)?.takeUnless { it.restored }?.info
+            ?.takeIf { it.authorId != null && it.title.isNotBlank() }?.let { return it }
+        return withContext(Dispatchers.IO) {
+            diskMutex.withLock {
+                val saved = disk.get("${scope}_${tid.value}")
+                val entry = listed(scope, tid) ?: return@withLock saved
+                if (entry.restored && saved != null) saved.withKnownDetails(entry.info) else entry.info.withKnownDetails(saved)
+            }
+        }
+    }
+
+    suspend fun remember(scope: String, tid: ThreadId, info: ThreadForumInfo) {
+        if (tid.value <= 0 || info.fid.value <= 0) return
+        withContext(Dispatchers.IO) {
+            diskMutex.withLock {
+                val key = "${scope}_${tid.value}"
+                val current = listed(scope, tid)
+                var resolved = info.withKnownDetails(current?.info)
+                try {
+                    val previous = disk.get(key)
+                    resolved = resolved.withKnownDetails(previous)
+                    if (previous != resolved) disk.set(key, resolved)
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    Logger.w("ThreadForumIndex", "Failed to cache board for thread ${tid.value}", error)
+                }
+                if (current == null || current.info != resolved || current.restored) rememberListed(scope, mapOf(tid to resolved))
+            }
+        }
+    }
+
+    internal fun clearMemory() { lists.value = emptyMap() }
+}
+
 class DiskCacheFactory(
     dbFactory: DatabaseFactory,
     val json: Json = Json { ignoreUnknownKeys = true },
@@ -38,6 +128,9 @@ class DiskCacheFactory(
     var imageCacheClearer: (suspend () -> okio.Path?)? = null
     @PublishedApi
     internal val memoryCacheClearers = mutableListOf<() -> Unit>()
+
+    val threadForums = ThreadForumIndex(create("thread_forum", maxSize = 512, expiration = threadForumLifetime))
+        .also { memoryCacheClearers += it::clearMemory }
 
     /**
      * Create a new DiskCache instance for a specific type <T>
@@ -52,7 +145,7 @@ class DiskCacheFactory(
         noinline removeIndex: ((String) -> Unit)? = null,
     ): DiskCache<T> {
         val serializer = try {
-            kotlinx.serialization.serializer<T>()
+            serializer<T>()
         } catch (e: Exception) {
             Logger.e("", "DiskCacheFactory: Could not find serializer for ${T::class.simpleName}. Disk cache will be disabled, using L1 MemoryCache only.", e)
             null
@@ -146,6 +239,7 @@ class DiskCacheFactory(
         return when (namespace) {
             "forum_page",
             "thread_page",
+            "thread_forum",
             "tag_page",
             "novel_thread_cache" -> "pages"
             "user_space",
@@ -194,14 +288,24 @@ class DiskCacheImpl<T : Any>(
 ) : DiskCache<T> {
 
     private val queries = database.diskCacheEntryQueries
-    private val scope = CoroutineScope(Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val trimRequests = Channel<Unit>(Channel.CONFLATED)
     private val namespaceDir = rootCacheDir / namespace
     
     private data class MemoryEntry<T>(val value: T, val createdAt: Long)
-    private val memoryCache = mutableMapOf<String, MemoryEntry<T>>()
+    private val memoryLock = SynchronizedObject()
+    private val memoryCache = LinkedHashMap<String, MemoryEntry<T>>()
 
     @PublishedApi
-    internal fun clearMemory() = memoryCache.clear()
+    internal fun clearMemory() = synchronized(memoryLock) { memoryCache.clear() }
+
+    private fun putMemoryEntry(key: String, entry: MemoryEntry<T>) {
+        synchronized(memoryLock) {
+            memoryCache.remove(key)
+            memoryCache[key] = entry
+            if (memoryCache.size > maxSize) memoryCache.remove(memoryCache.keys.first())
+        }
+    }
 
     init {
         if (serializer != null) {
@@ -209,6 +313,9 @@ class DiskCacheImpl<T : Any>(
                 fileSystem.createDirectories(namespaceDir)
             } catch (e: Exception) {
                 Logger.e("DiskCacheImpl", "Failed to create namespace directory namespace=$namespace", e)
+            }
+            scope.launch {
+                for (request in trimRequests) trimDiskCache()
             }
         }
     }
@@ -219,11 +326,7 @@ class DiskCacheImpl<T : Any>(
         val now = getTimeMillis()
         
         // L1 Cache
-        memoryCache.remove(key) // Ensure it moves to end of LinkedHashMap iteration order if already exists
-        memoryCache[key] = MemoryEntry(value, now)
-        if (memoryCache.size > maxSize) {
-            memoryCache.keys.firstOrNull()?.let { memoryCache.remove(it) }
-        }
+        putMemoryEntry(key, MemoryEntry(value, now))
 
         if (serializer == null) return
 
@@ -256,8 +359,7 @@ class DiskCacheImpl<T : Any>(
                     writeIndex()
                 }
             }
-            // Trigger LRU asynchronously
-            maintainLRU()
+            trimRequests.trySend(Unit)
         } catch (e: Exception) {
             Logger.e("DiskCacheImpl", "Failed to update DB metadata for namespace=$namespace key=$key", e)
             // Cleanup file if DB failed
@@ -273,15 +375,14 @@ class DiskCacheImpl<T : Any>(
         val now = getTimeMillis()
         
         // Try L1 Memory Cache
-        val memEntry = memoryCache[key]
+        val memEntry = synchronized(memoryLock) {
+            memoryCache.remove(key)?.also { memoryCache[key] = it }
+        }
         if (memEntry != null) {
             if (expirationMs != null && now - memEntry.createdAt > expirationMs) {
                 remove(key) // clear from both mem and disk
                 return null
             }
-            // Update LRU position
-            memoryCache.remove(key)
-            memoryCache[key] = memEntry
             return memEntry.value
         }
 
@@ -334,10 +435,7 @@ class DiskCacheImpl<T : Any>(
         return try {
             val decoded = json.decodeFromString(serializer, jsonString)
             // Populate L1 cache
-            memoryCache[key] = MemoryEntry(decoded, entry.createdAt)
-            if (memoryCache.size > maxSize) {
-                memoryCache.keys.firstOrNull()?.let { memoryCache.remove(it) }
-            }
+            putMemoryEntry(key, MemoryEntry(decoded, entry.createdAt))
             decoded
         } catch (e: Exception) {
             Logger.w("DiskCacheImpl", "Failed to decode cache value namespace=$namespace key=$key", e)
@@ -347,7 +445,7 @@ class DiskCacheImpl<T : Any>(
     }
 
     override fun remove(key: String) {
-        memoryCache.remove(key)
+        synchronized(memoryLock) { memoryCache.remove(key) }
         if (serializer == null) return
         try {
             if (removeIndex == null) queries.delete(namespace, key)
@@ -362,8 +460,7 @@ class DiskCacheImpl<T : Any>(
     }
 
     override fun removeByPrefix(prefix: String) {
-        val memMatching = memoryCache.keys.filter { it.startsWith(prefix) }
-        memMatching.forEach { memoryCache.remove(it) }
+        synchronized(memoryLock) { memoryCache.keys.removeAll { it.startsWith(prefix) } }
         
         if (serializer == null) return
         try {
@@ -387,7 +484,7 @@ class DiskCacheImpl<T : Any>(
     }
 
     override fun clear() {
-        memoryCache.clear()
+        clearMemory()
         if (serializer == null) return
         try {
             if (removeIndex == null) queries.clearNamespace(namespace)
@@ -404,20 +501,11 @@ class DiskCacheImpl<T : Any>(
         }
     }
 
-    private fun maintainLRU() {
-        if (serializer == null) return
-        scope.launch {
-            try {
-                val targets = queries.getLRUTargets(namespace, maxSize.toLong()).executeAsList()
-                if (targets.isNotEmpty()) {
-                    // Start deleting excess entries from DB and file system
-                    targets.forEach { targetKey ->
-                        remove(targetKey)
-                    }
-                }
-            } catch (e: Exception) {
-                Logger.w("DiskCacheImpl", "Failed to maintain LRU namespace=$namespace", e)
-            }
+    private fun trimDiskCache() {
+        try {
+            queries.getLRUTargets(namespace, maxSize.toLong()).executeAsList().forEach(::remove)
+        } catch (e: Exception) {
+            Logger.w("DiskCacheImpl", "Failed to maintain LRU namespace=$namespace", e)
         }
     }
 }

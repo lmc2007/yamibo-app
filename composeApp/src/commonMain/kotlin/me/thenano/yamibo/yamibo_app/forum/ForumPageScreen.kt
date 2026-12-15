@@ -1,6 +1,8 @@
 package me.thenano.yamibo.yamibo_app.forum
 
 
+import me.thenano.yamibo.yamibo_app.LocalAppFeedbackController
+import me.thenano.yamibo.yamibo_app.LocalAppTaskManager
 import me.thenano.yamibo.yamibo_app.LocalForumErrorMessageResolver
 import YamiboIcons
 import androidx.compose.animation.core.*
@@ -8,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -38,11 +41,15 @@ import me.thenano.yamibo.yamibo_app.components.feedback.shimmer
 import me.thenano.yamibo.yamibo_app.components.navigation.YamiboTopBar
 import me.thenano.yamibo.yamibo_app.components.navigation.YamiboTopBarIconAction
 import me.thenano.yamibo.yamibo_app.components.theme.YamiboTheme
+import me.thenano.yamibo.yamibo_app.feedback.AppFeedbackDuration
 import me.thenano.yamibo.yamibo_app.forum.components.*
 import me.thenano.yamibo.yamibo_app.forum.search.ISearchScreen
 import me.thenano.yamibo.yamibo_app.i18n.i18n
 import me.thenano.yamibo.yamibo_app.navigation.LocalNavigator
 import me.thenano.yamibo.yamibo_app.navigation.ScreenId
+import me.thenano.yamibo.yamibo_app.navigation.StatusBarScrollToTop
+import me.thenano.yamibo.yamibo_app.repository.inapplinknavigation.threadLinkForumId
+import me.thenano.yamibo.yamibo_app.task.AppTaskKey
 import me.thenano.yamibo.yamibo_app.userspace.IUserSpaceScreen
 import me.thenano.yamibo.yamibo_app.webview.action.IActionWebView
 
@@ -69,8 +76,8 @@ fun ForumPageScreen(fid: ForumId, name: String, screenId: ScreenId) {
     val authRepository = LocalAuthRepository.current
     val navigator = LocalNavigator.current
     val scope = rememberCoroutineScope()
-    val feedbackController = me.thenano.yamibo.yamibo_app.LocalAppFeedbackController.current
-    val appTaskManager = me.thenano.yamibo.yamibo_app.LocalAppTaskManager.current
+    val feedbackController = LocalAppFeedbackController.current
+    val appTaskManager = LocalAppTaskManager.current
     val favoriteForums by forumRepository.favoriteForums.collectAsState()
     val isFavoriteForum = fid in favoriteForums
 
@@ -188,13 +195,13 @@ fun ForumPageScreen(fid: ForumId, name: String, screenId: ScreenId) {
                     if (formHash == null) {
                         feedbackController.post(
                             message = i18n("未登入，請先登入後再收藏"),
-                            duration = me.thenano.yamibo.yamibo_app.feedback.AppFeedbackDuration.Short
+                            duration = AppFeedbackDuration.Short
                         )
                         return@ForumTopBar
                     }
                     val feedbackGroup = "forum-favorite:${fid.value}"
                     appTaskManager.launch(
-                        key = me.thenano.yamibo.yamibo_app.task.AppTaskKey("forum-favorite-toggle:${fid.value}"),
+                        key = AppTaskKey("forum-favorite-toggle:${fid.value}"),
                     ) {
                         if (isFavoriteForum) {
                             feedbackController.post(i18n("正在解除本版收藏..."), groupKey = feedbackGroup)
@@ -267,7 +274,7 @@ fun ForumPageScreen(fid: ForumId, name: String, screenId: ScreenId) {
                                         val msg = i18n(errorMessages.resolve(result))
                                         feedbackController.post(
                                             message = i18n("刷新失敗：{}", msg),
-                                            duration = me.thenano.yamibo.yamibo_app.feedback.AppFeedbackDuration.Short
+                                            duration = AppFeedbackDuration.Short
                                         )
                                     }
                                 }
@@ -289,20 +296,20 @@ fun ForumPageScreen(fid: ForumId, name: String, screenId: ScreenId) {
                             onPinnedItemClick = { item ->
                                 when (item) {
                                     is PinnedItem.Thread -> {
-                                        threadOpener.open(item.tid, item.title)
+                                        threadOpener.open(item.tid, item.title, threadLinkForumId(item.url))
                                     }
                                     is PinnedItem.Announcement -> {
                                         scope.launch {
                                             feedbackController.post(
                                                 i18n("暫不支持跳轉到公告頁"),
-                                                duration = me.thenano.yamibo.yamibo_app.feedback.AppFeedbackDuration.Short
+                                                duration = AppFeedbackDuration.Short
                                             )
                                         }
                                     }
                                 }
                             },
                             onThreadClick = { thread ->
-                                threadOpener.open(thread.tid, thread.title, fid, summary = thread, neighbors = current.page.threads)
+                                threadOpener.open(thread.tid, thread.title, summary = thread, neighbors = current.page.threads, listedIn = fid)
                             },
                             onAuthorClick = { user ->
                                 navigator.navigate(IUserSpaceScreen(user.uid, user.name))
@@ -485,8 +492,8 @@ private fun ForumContent(
     onAuthorClick: (User) -> Unit,
 ) {
     key(forumPage.pageNav?.currentPage ?: 1) {
-        val topScrollState = androidx.compose.foundation.lazy.rememberLazyListState()
-        me.thenano.yamibo.yamibo_app.navigation.StatusBarScrollToTop { topScrollState.scrollToItem(0) }
+        val topScrollState = rememberLazyListState()
+        StatusBarScrollToTop { topScrollState.scrollToItem(0) }
         LazyColumn(state = topScrollState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
             /** forum stats bar */
             item {
@@ -530,8 +537,8 @@ private fun ForumContent(
             }
 
             /** page navigation */
-            if (forumPage.pageNav != null) {
-                item { PageNavigation(pageNav = forumPage.pageNav!!, onPageChange = onPageChange) }
+            forumPage.pageNav?.let { pageNav ->
+                item { PageNavigation(pageNav = pageNav, onPageChange = onPageChange) }
             }
         }
     }

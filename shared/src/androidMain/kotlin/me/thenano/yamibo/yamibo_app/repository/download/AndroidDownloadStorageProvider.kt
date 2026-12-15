@@ -20,16 +20,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import me.thenano.yamibo.yamibo_app.Logger
-import me.thenano.yamibo.yamibo_app.repository.settings.AppSettingsRepository
 
 class AndroidDownloadStorageProvider(
     context: Context,
-    private val appSettingsRepository: AppSettingsRepository,
+    private val folderUri: () -> String,
     private val json: Json = Json { ignoreUnknownKeys = true },
 ) : DownloadStorageProvider {
     private val resolver = context.applicationContext.contentResolver
 
-    override val mayHaveDownloads: Boolean get() = appSettingsRepository.backupFolderUri.getValue().isNotBlank()
+    override val mayHaveDownloads: Boolean get() = folderUri().isNotBlank()
 
     override suspend fun getSelectedFolderLabel(): String? =
         selectedTreeUri()?.let { queryDisplayName(rootDocumentUri(it)) }
@@ -118,6 +117,9 @@ class AndroidDownloadStorageProvider(
         return seekable(file, generation)
     }
 
+    private fun cachedArchive(file: Uri, generation: String) =
+        File(archiveCache, (file.toString() + generation).encodeUtf8().sha256().hex())
+
     private fun seekable(file: Uri, generation: String): SeekableSource {
         val fd = checkNotNull(resolver.openFileDescriptor(file, "r"))
         val input = ParcelFileDescriptor.AutoCloseInputStream(fd)
@@ -135,7 +137,7 @@ class AndroidDownloadStorageProvider(
         }
         input.close()
         archiveCache.mkdirs()
-        val cache = File(archiveCache, (file.toString() + generation).encodeUtf8().sha256().hex())
+        val cache = cachedArchive(file, generation)
         if (!cache.exists()) {
             val partial = File.createTempFile("reading-", ".tmp", archiveCache)
             try {
@@ -295,13 +297,44 @@ class AndroidDownloadStorageProvider(
         return errors
     }
 
-    override val offlineFiles: OfflineFiles = object : OfflineFiles {
+    override val libraryKeys: LibraryKeys = AndroidLibraryKeys(context.applicationContext)
+    override suspend fun getLibraryLocation(): String? = selectedTreeUri()?.let {
+        val label = if (it.authority == "com.android.externalstorage.documents") DocumentsContract.getTreeDocumentId(it)
+            else queryDisplayName(rootDocumentUri(it)) ?: return null
+        "$label/$ROOT_DIR/library"
+    }
+
+    override val offlineFiles: OfflineFiles = treeFiles(null, true)
+
+    override suspend fun <T> withTransferFolder(folder: String, exporting: Boolean, block: suspend (OfflineFiles) -> T): T {
+        val uri = Uri.parse(folder)
+        require(uri.scheme == "content" && DocumentsContract.isTreeUri(uri))
+        val current = selectedTreeUri()
+        if (exporting && current != null && current.authority == uri.authority) {
+            val library = downloadsRoot(current)?.let { findChild(current, it, "library") }
+            require(library == null || DocumentsContract.getDocumentId(library) != DocumentsContract.getTreeDocumentId(uri)) {
+                "目標已有書庫，請選擇其他資料夾"
+            }
+        }
+        return block(treeFiles(uri, exporting))
+    }
+
+    private fun treeFiles(external: Uri?, writable: Boolean): OfflineFiles = object : OfflineFiles {
+        // Keep document handles only for the current library session. A rescan, account
+        // or storage change resolves directories again. Never cache a missing document.
+        private val directories = android.util.LruCache<Pair<Uri, String>, Uri>(64)
+        override fun resetHandles() {
+            directories.evictAll()
+            immutableFiles.evictAll()
+        }
         private val immutableFiles = android.util.LruCache<Pair<String, String>, Uri>(256)
-        private fun tree(storage: String) = checkNotNull(selectedTreeUri()).also { check(it.toString() == storage) }
+        private fun tree(storage: String) = checkNotNull(external ?: selectedTreeUri()).also { check(it.toString() == storage) }
         private fun dir(tree: Uri, parts: List<String>, create: Boolean = false): Uri? {
             var current = rootDocumentUri(tree)
-            for (part in listOf(ROOT_DIR, "library") + parts) {
-                current = if (create) ensureDirectory(tree, current, part) else findChild(tree, current, part) ?: return null
+            for (part in if (external == null) listOf(ROOT_DIR, "library") + parts else parts) {
+                val key = current to part
+                current = if (create) ensureDirectory(tree, current, part).also { directories.put(key, it) }
+                else directories.get(key) ?: findChild(tree, current, part)?.also { directories.put(key, it) } ?: return null
             }
             return current
         }
@@ -315,7 +348,7 @@ class AndroidDownloadStorageProvider(
         private fun <T> openKnown(storage: String, path: String, read: (Uri) -> T): T? {
             val tree = tree(storage)
             val cacheKey = storage to path
-            val immutable = !path.endsWith("/manifest.json")
+            val immutable = !path.endsWith(".json")
             if (immutable) immutableFiles.get(cacheKey)?.let { uri ->
                 try { return read(uri) } catch (_: FileNotFoundException) { immutableFiles.remove(cacheKey) }
             }
@@ -333,12 +366,13 @@ class AndroidDownloadStorageProvider(
 
         override fun names(storage: String, path: String): List<String> {
             val tree = tree(storage)
-            return dir(tree, libraryParts(path))?.let { parent ->
+            return dir(tree, if (path.isEmpty()) emptyList() else libraryParts(path))?.let { parent ->
                 listChildren(tree, parent).map { it.name.removeSuffix(".previous") }.distinct()
             }.orEmpty()
         }
 
         override fun install(storage: String, path: String, checksum: String, source: () -> okio.Source) {
+            check(writable)
             val tree = tree(storage)
             val parts = libraryParts(path)
             val name = parts.last()
@@ -357,6 +391,12 @@ class AndroidDownloadStorageProvider(
                 checkNotNull(resolver.openOutputStream(tmp, "wt")).sink().buffer().use { sink -> source().use(sink::writeAll) }
                 checkNotNull(resolver.openInputStream(tmp)).source().verifyDigest(checksum)
                 check(tree(storage) == tree)
+                // Pipe-backed documents can reuse the same URI after replacement. Drop the
+                // seekable copy first so a transfer retry reads the newly installed ZIP.
+                if (current != null && name.endsWith(".zip")) {
+                    val cache = cachedArchive(current, path)
+                    check(!cache.exists() || cache.delete())
+                }
                 previous = current?.let { checkNotNull(DocumentsContract.renameDocument(resolver, it, "$name.previous")) }
                 checkNotNull(DocumentsContract.renameDocument(resolver, tmp, name))
             } catch (error: Throwable) {
@@ -368,6 +408,7 @@ class AndroidDownloadStorageProvider(
         }
 
         override fun remove(storage: String, path: String) {
+            check(writable)
             immutableFiles.remove(storage to path)
             val tree = tree(storage)
             val parts = libraryParts(path)
@@ -384,7 +425,7 @@ class AndroidDownloadStorageProvider(
      * SecurityException 在 UI 執行緒上未捕獲而閃退。
      */
     private fun selectedTreeUri(): Uri? {
-        val value = appSettingsRepository.backupFolderUri.getValue().takeIf { it.isNotBlank() } ?: return null
+        val value = folderUri().takeIf { it.isNotBlank() } ?: return null
         val uri = runCatching { Uri.parse(value) }.getOrNull() ?: return null
         val hasPersistedGrant = resolver.persistedUriPermissions.any {
             it.uri == uri && it.isReadPermission && it.isWritePermission
@@ -529,10 +570,6 @@ class AndroidDownloadStorageProvider(
         const val QUEUE_FILE = "queue.json"
     }
 }
-internal fun isCompletedThreadDownloadDirectory(name: String): Boolean =
-    name.startsWith("thread_") &&
-        !name.endsWith(".tmp") &&
-        !name.endsWith(".previous")
 
 internal fun Throwable.isMissingDocumentFailure(): Boolean {
     var error: Throwable? = this
@@ -553,7 +590,7 @@ internal fun Throwable.isTransientStorageFailure(): Boolean =
 internal actual fun isReadableDownloadedBitmap(bytes: ByteArray): Boolean {
     if (android.os.Build.VERSION.SDK_INT >= 28) {
         return try {
-            val source = android.graphics.ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes))
+            val source = android.graphics.ImageDecoder.createSource(ByteBuffer.wrap(bytes))
             android.graphics.ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
                 decoder.setTargetSampleSize((maxOf(info.size.width, info.size.height) / 256).coerceAtLeast(1))
             }.recycle()

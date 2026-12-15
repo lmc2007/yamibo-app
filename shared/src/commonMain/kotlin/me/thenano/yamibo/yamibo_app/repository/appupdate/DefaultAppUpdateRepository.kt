@@ -96,7 +96,7 @@ class DefaultAppUpdateRepository(
         var firstSuccessfulSource: AppUpdateSource? = null
 
         for (source in orderedSources) {
-            val result = runCatching {
+            val manifest = try {
                 val response = httpClient.get(source.manifestUrl) {
                     timeout {
                         requestTimeoutMillis = source.requestTimeoutMillis
@@ -108,20 +108,10 @@ class DefaultAppUpdateRepository(
                     error("HTTP ${response.status.value}")
                 }
                 json.decodeFromString<AppUpdateManifestDto>(response.bodyAsText())
-            }
-            val manifest = result
-                .onFailure { error ->
-                    if (error !is CancellationException) {
-                        Logger.w(TAG, "Failed to fetch or decode update manifest source=${source.name}", error)
-                    }
-                }
-                .getOrNull()
-            if (manifest == null) {
-                if (result.exceptionOrNull() is CancellationException) throw result.exceptionOrNull() as CancellationException
-                val message = result.exceptionOrNull()?.message
-                    ?.lineSequence()
-                    ?.firstOrNull()
-                    ?: "manifest parse failed"
+            } catch (error: Throwable) {
+                if (error is CancellationException) throw error
+                Logger.w(TAG, "Failed to fetch or decode update manifest source=${source.name}", error)
+                val message = error.message?.lineSequence()?.firstOrNull() ?: "manifest parse failed"
                 errors += "${source.name}: $message"
                 continue
             }
@@ -143,8 +133,7 @@ class DefaultAppUpdateRepository(
                 continue
             }
 
-            // Fetch remote changelog if possible
-            val changelogText = runCatching {
+            val changelogText = try {
                 val changelogUrl = resolveChangelogUrl(source.manifestUrl, manifest.versionCode)
                 val response = httpClient.get(changelogUrl) {
                     timeout {
@@ -153,14 +142,12 @@ class DefaultAppUpdateRepository(
                         socketTimeoutMillis = source.requestTimeoutMillis
                     }
                 }
-                if (response.status.isSuccess()) {
-                    response.bodyAsText()
-                } else {
-                    null
-                }
+                if (response.status.isSuccess()) response.bodyAsText() else null
+            } catch (error: Throwable) {
+                if (error is CancellationException) throw error
+                Logger.d(TAG, "Failed to fetch update changelog source=${source.name} version=${manifest.versionCode}", error)
+                null
             }
-                .onFailure { Logger.d(TAG, "Failed to fetch update changelog source=${source.name} version=${manifest.versionCode}", it) }
-                .getOrNull()
 
             val release = manifest.toRelease(source, platform, changelogText)
 

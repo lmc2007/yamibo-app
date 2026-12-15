@@ -1,5 +1,6 @@
 package me.thenano.yamibo.yamibo_app.thread.reader.components.post
 
+import me.thenano.yamibo.yamibo_app.LocalAuthRepository
 import me.thenano.yamibo.yamibo_app.i18n.i18n
 
 import YamiboIcons
@@ -30,6 +31,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -43,15 +45,14 @@ import io.github.littlesurvival.dto.page.ManageButton
 import io.github.littlesurvival.dto.page.VotersPopoutScreen
 import io.github.littlesurvival.dto.value.PollOptionId
 import me.thenano.yamibo.yamibo_app.components.text.rememberConvertedText
-import me.thenano.yamibo.yamibo_app.LocalNovelReaderSettingsRepository
 import me.thenano.yamibo.yamibo_app.navigation.LocalNavigator
+import me.thenano.yamibo.yamibo_app.repository.forum.ForumSupplementalMetadata
 import me.thenano.yamibo.yamibo_app.repository.inapplinknavigation.InAppLinkContext
 import me.thenano.yamibo.yamibo_app.components.theme.YamiboTheme
 import me.thenano.yamibo.yamibo_app.thread.reader.debug.DebugRecomposeProbe
 import me.thenano.yamibo.yamibo_app.thread.reader.debug.debugPerfLog
 import me.thenano.yamibo.yamibo_app.thread.reader.components.post.impl.*
 import me.thenano.yamibo.yamibo_app.util.rememberImageRequest
-import me.thenano.yamibo.yamibo_app.util.state
 import me.thenano.yamibo.yamibo_app.userspace.IUserSpaceScreen
 import me.thenano.yamibo.yamibo_app.webview.action.IActionWebView
 
@@ -112,28 +113,7 @@ fun PostRenderer(
 ) {
     DebugRecomposeProbe("PostRenderer") { "${post.pid.value}#${post.floor}" }
 
-    var showRateDialog by remember { mutableStateOf(false) }
-    var showRateResultsDialog by remember { mutableStateOf(false) }
-    var showCommentDialog by remember { mutableStateOf(false) }
-    var showManageDialog by remember { mutableStateOf(false) }
-    val navigator = LocalNavigator.current
-
-    fun openManageAction(button: ManageButton) {
-        val url = if (button.url.startsWith("http://") || button.url.startsWith("https://")) {
-            button.url
-        } else {
-            "https://bbs.yamibo.com/${button.url.removePrefix("/")}"
-        }
-        navigator.navigate(
-            IActionWebView(
-                title = button.name,
-                initialUrl = url,
-                successCondition = { target -> target.contains("mod=viewthread") && target.contains("tid=") },
-            )
-        )
-    }
-    val novelSettingsRepo = LocalNovelReaderSettingsRepository.current
-    val contentWidthFraction = novelSettingsRepo.contentWidthFraction.state()
+    val contentWidthFraction = readerPostContentWidth()
     val density = LocalDensity.current
     val cachedMinHeight = remember(cachedHeightPx, density) {
         cachedHeightPx?.let { with(density) { it.toDp() } } ?: 0.dp
@@ -144,7 +124,7 @@ fun PostRenderer(
             .heightIn(min = cachedMinHeight)
             .onSizeChanged { size ->
                 if (size.height > 0) {
-                    debugPerfLog("post_height|pid=${post.pid.value}|floor=${post.floor}|height=${size.height}")
+                    debugPerfLog { "post_height|pid=${post.pid.value}|floor=${post.floor}|height=${size.height}" }
                     onHeightChanged?.invoke(size.height)
                 }
             }
@@ -182,6 +162,27 @@ fun PostRenderer(
             }
         }
         return
+    }
+
+    var showRateDialog by remember { mutableStateOf(false) }
+    var showRateResultsDialog by remember { mutableStateOf(false) }
+    var showCommentDialog by remember { mutableStateOf(false) }
+    var showManageDialog by remember { mutableStateOf(false) }
+    val navigator = LocalNavigator.current
+
+    fun openManageAction(button: ManageButton) {
+        val url = if (button.url.startsWith("http://") || button.url.startsWith("https://")) {
+            button.url
+        } else {
+            "https://bbs.yamibo.com/${button.url.removePrefix("/")}"
+        }
+        navigator.navigate(
+            IActionWebView(
+                title = button.name,
+                initialUrl = url,
+                successCondition = { target -> target.contains("mod=viewthread") && target.contains("tid=") },
+            )
+        )
     }
 
     Box(
@@ -425,10 +426,10 @@ fun PostRenderer(
         var rateHint by remember { mutableStateOf<String?>(null) }
         var dailyRemaining by remember { mutableStateOf<Int?>(null) }
         var loadingDailyRemaining by remember { mutableStateOf(true) }
-        val ratingAuth = me.thenano.yamibo.yamibo_app.LocalAuthRepository.current
+        val ratingAuth = LocalAuthRepository.current
         LaunchedEffect(post.pid, linkContext.currentTid) {
             dailyRemaining = linkContext.currentTid?.let { tid ->
-                me.thenano.yamibo.yamibo_app.repository.forum.ForumSupplementalMetadata.ratingRemaining(
+                ForumSupplementalMetadata.ratingRemaining(
                     tid, post.pid, ratingAuth.cookieStore.load().orEmpty(),
                 )
             }
@@ -460,10 +461,11 @@ fun PostRenderer(
             title = { Text(i18n("本帖評分"), fontWeight = FontWeight.Bold, fontSize = 20.sp) },
             text = {
                 Column {
+                    val remaining = dailyRemaining
                     Text(
                         text = when {
                             loadingDailyRemaining -> i18n("今日剩餘評分：載入中")
-                            dailyRemaining != null -> i18n("今日剩餘評分：{}", dailyRemaining!!)
+                            remaining != null -> i18n("今日剩餘評分：{}", remaining)
                             else -> i18n("今日剩餘評分：暫無資料")
                         },
                         fontSize = 12.sp,
@@ -822,7 +824,7 @@ private fun RateOptionButton(
             color = if (selected) Color.White else colors.textDark,
             fontSize = 14.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            textAlign = TextAlign.Center,
         )
     }
 }
