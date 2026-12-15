@@ -15,11 +15,19 @@ import io.github.littlesurvival.dto.page.SearchPage
 import io.github.littlesurvival.dto.value.FormHash
 import io.github.littlesurvival.dto.value.ForumId
 import io.github.littlesurvival.dto.value.SearchId
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import me.thenano.yamibo.yamibo_app.store.auth.CookieStore
 import me.thenano.yamibo.yamibo_app.repository.forum.ForumFavoriteSynchronizer
 import me.thenano.yamibo.yamibo_app.repository.forum.HomePageLoader
-import me.thenano.yamibo.yamibo_app.repository.forum.getValidForumPage
-import me.thenano.yamibo.yamibo_app.repository.forum.storeForumResult
+import me.thenano.yamibo.yamibo_app.repository.forum.ForumPageCache
 import me.thenano.yamibo.yamibo_app.store.forum.ForumFavoriteStore
 import kotlin.time.Duration.Companion.hours
 
@@ -36,7 +44,7 @@ class AndroidForumRepository(
     override val smartComics = SmartComicCatalog(diskCacheFactory, appSyncService?.mutationRecorder)
     private val homeCache = diskCacheFactory.create<HomePage>("home_page", maxSize = 1, expiration = 12.hours)
     private val homeLoader = HomePageLoader(homeCache)
-    private val forumCache = diskCacheFactory.create<ForumPage>("forum_page", maxSize = 60, expiration = 2.hours)
+    private val forumCache = ForumPageCache(diskCacheFactory)
     private val favoriteSynchronizer = ForumFavoriteSynchronizer(forumFavoriteStore) { page ->
         yamiboClient.fetchFavoritePage(type = FavoriteType.Forum, page = page)
     }
@@ -46,7 +54,7 @@ class AndroidForumRepository(
     override suspend fun fetchHomePage(): YamiboResult<HomePage> {
         yamiboClient.setCookie(cookieStore.load() ?: "")
         return homeLoader.fetch(
-            request = { yamiboClient.fetchHomePage() },
+            request = { awaitHomeRequest { yamiboClient.fetchHomePage() } },
             onValidated = favoriteSynchronizer::applyHomePage,
         )
     }
@@ -57,10 +65,11 @@ class AndroidForumRepository(
         filterType: FilterType?,
         orderType: OrderType?,
     ): YamiboResult<ForumPage> {
-        yamiboClient.setCookie(cookieStore.load() ?: "")
+        val session = cookieStore.load().orEmpty()
+        yamiboClient.setCookie(session)
         val result = yamiboClient.fetchForumById(fid, filterType, orderType, page)
 
-        return forumCache.storeForumResult(forumCacheKey(fid, page, filterType, orderType), fid, result)
+        return forumCache.store(forumCache.key(fid, page, filterType, orderType), fid, session, result)
     }
 
     override suspend fun fetchSearch(
@@ -105,18 +114,22 @@ class AndroidForumRepository(
         filterType: FilterType?,
         orderType: OrderType?,
     ): ForumPage? =
-        forumCache.getValidForumPage(forumCacheKey(fid, page, filterType, orderType), fid)
+        forumCache.get(forumCache.key(fid, page, filterType, orderType), fid, cookieStore.load().orEmpty())
+}
 
-    private fun forumCacheKey(
-        fid: ForumId,
-        page: Int,
-        filterType: FilterType?,
-        orderType: OrderType?,
-    ): String = ForumRepository.ForumCacheKey(
-        fid = fid.value,
-        page = page,
-        filterTypeId = filterType?.id?.value,
-        orderFilter = orderType?.filter,
-        orderBy = orderType?.orderBy,
-    ).toCacheKey()
+// Ktor Android closes a partially read response synchronously on the cancelling thread.
+// Keep header setup in the caller, but never let Activity disposal close a socket on Main.
+// Only the SDK call is isolated. Validation and cache writes stay in the caller's job.
+private suspend fun <T> awaitHomeRequest(fetch: suspend () -> T): T {
+    currentCoroutineContext().ensureActive()
+    val request = CoroutineScope(Dispatchers.IO).async(start = CoroutineStart.UNDISPATCHED) { fetch() }
+    try {
+        val result = request.await()
+        currentCoroutineContext().ensureActive()
+        return result
+    } finally {
+        if (!request.isCompleted) {
+            withContext(NonCancellable + Dispatchers.IO) { request.cancelAndJoin() }
+        }
+    }
 }

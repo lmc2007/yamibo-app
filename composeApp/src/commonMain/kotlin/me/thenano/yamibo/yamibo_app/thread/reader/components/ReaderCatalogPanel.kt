@@ -41,12 +41,12 @@ import me.thenano.yamibo.yamibo_app.forum.components.PagePickerDialog
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.ensureActive
-import kotlin.coroutines.coroutineContext
 import me.thenano.yamibo.yamibo_app.components.theme.YamiboTheme
 import me.thenano.yamibo.yamibo_app.i18n.i18n
 import me.thenano.yamibo.yamibo_app.repository.ChapterStateRepository
@@ -54,6 +54,7 @@ import me.thenano.yamibo.yamibo_app.repository.download.DownloadQueueEntry
 import me.thenano.yamibo.yamibo_app.repository.download.DownloadStatus
 import me.thenano.yamibo.yamibo_app.thread.components.catalogDownloadLabel
 import me.thenano.yamibo.yamibo_app.thread.components.chapterPercentProgressLabel
+import kotlin.time.Duration.Companion.milliseconds
 
 /** Catalog drawer panel showing pages and post-entries */
 @Composable
@@ -119,15 +120,19 @@ internal fun ReaderCatalogPanel(
             posts.filter { catalogTitle(it).contains(textQuery, ignoreCase = true) }
         }
     }
-    val visiblePages = (1..totalPages).filter { textQuery.isEmpty() || visiblePosts[it].orEmpty().isNotEmpty() }
-    val keys = buildList {
-        if ((message != null && messagePage == null) || (textQuery.isNotEmpty() && visiblePages.isEmpty())) add("catalog_message")
-        for (page in visiblePages) {
-            add("page_header_$page")
-            if (message != null && messagePage == page) add("catalog_message")
-            if (textQuery.isNotEmpty() || page in expandedPages) {
-                if (page !in loadedPostsByPage) add("page_loading_$page")
-                else visiblePosts[page].orEmpty().forEach { add("post_${page}_${it.pid.value}") }
+    val visiblePages = remember(totalPages, textQuery, visiblePosts) {
+        (1..totalPages).filter { textQuery.isEmpty() || visiblePosts[it].orEmpty().isNotEmpty() }
+    }
+    val keys = remember(visiblePages, visiblePosts, textQuery, expandedPages, message, messagePage) {
+        buildList {
+            if ((message != null && messagePage == null) || (textQuery.isNotEmpty() && visiblePages.isEmpty())) add("catalog_message")
+            for (page in visiblePages) {
+                add("page_header_$page")
+                if (message != null && messagePage == page) add("catalog_message")
+                if (textQuery.isNotEmpty() || page in expandedPages) {
+                    if (page !in visiblePosts) add("page_loading_$page")
+                    else visiblePosts[page].orEmpty().forEach { add("post_${page}_${it.pid.value}") }
+                }
             }
         }
     }
@@ -158,13 +163,12 @@ internal fun ReaderCatalogPanel(
         loadingPages[page] = true
         return try {
             latestLoadPage(page).also {
-                coroutineContext.ensureActive()
+                currentCoroutineContext().ensureActive()
                 if (!it) loadErrors[page] = true
                 else snapshotFlow { page in latestPosts }.first { loaded -> loaded }
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
             loadErrors[page] = true
             false
         } finally {
@@ -201,7 +205,7 @@ internal fun ReaderCatalogPanel(
                 locate(key)
             }
             highlightedKey = key
-            delay(900)
+            delay(900.milliseconds)
             highlightedKey = null
         }
     }

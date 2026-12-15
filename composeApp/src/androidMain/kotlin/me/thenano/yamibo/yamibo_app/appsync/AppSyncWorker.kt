@@ -3,6 +3,7 @@ package me.thenano.yamibo.yamibo_app.appsync
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import kotlinx.coroutines.CancellationException
 import me.thenano.yamibo.yamibo_app.Database
 import me.thenano.yamibo.yamibo_app.Logger
 import me.thenano.yamibo.yamibo_app.db.DatabaseFactory
@@ -37,9 +38,10 @@ class AppSyncWorker(
             return Result.success()
         }
         if (runAttemptCount >= MAX_RETRY_ATTEMPTS) return Result.failure()
-        val client = AndroidYamiboClientProvider.get(applicationContext)
+        val cookieStore = AndroidCookieStore(applicationContext)
+        val client = AndroidYamiboClientProvider.get(cookieStore)
         val auth = AndroidAuthRepository(
-            AndroidCookieStore(applicationContext),
+            cookieStore,
             AndroidUserStore(applicationContext),
             client,
         )
@@ -104,6 +106,7 @@ class AppSyncWorker(
             -> Result.retry()
         }
     } catch (error: Throwable) {
+        if (error is CancellationException) throw error
         Logger.e("AppSyncWorker", "Background AppSync failed", error)
         Result.retry()
     }

@@ -36,6 +36,9 @@ import me.thenano.yamibo.yamibo_app.LocalFavoriteCategory
 import me.thenano.yamibo.yamibo_app.LocalFavoriteCollection
 import me.thenano.yamibo.yamibo_app.LocalFavoriteItem
 
+internal fun favoriteTargetTypeFromStorage(value: String?): FavoriteTargetType =
+    FavoriteTargetType.entries.firstOrNull { it.name == value } ?: FavoriteTargetType.ThreadNormal
+
 class FavoriteStoreRepositoryImpl internal constructor(
     private val db: Database,
     private val mutationRecorder: AppSyncMutationRecorder? = null,
@@ -112,7 +115,7 @@ class FavoriteStoreRepositoryImpl internal constructor(
             ->
             collectionId to FavoriteItem(
                 id = id,
-                targetType = FavoriteTargetType.fromStorage(targetType),
+                targetType = favoriteTargetTypeFromStorage(targetType),
                 targetId = targetId,
                 title = title,
                 coverUrl = coverUrl,
@@ -1102,7 +1105,7 @@ class FavoriteStoreRepositoryImpl internal constructor(
         recorder: AppSyncMutationRecorder,
     ): List<LocalSyncOperationDraft> {
         val keys = (before.keys + after.keys).sortedWith(
-            compareBy<ProjectedEntityKey>({ FAVORITE_DOMAIN_ORDER[it.domain] ?: Int.MAX_VALUE }, { it.entityId }),
+            compareBy({ FAVORITE_DOMAIN_ORDER[it.domain] ?: Int.MAX_VALUE }, { it.entityId }),
         )
         return keys.mapNotNull { key ->
             val old = before[key]
@@ -1188,7 +1191,7 @@ class FavoriteStoreRepositoryImpl internal constructor(
     private fun LocalFavoriteItem.toModel(): FavoriteItem {
         return FavoriteItem(
             id = id,
-            targetType = FavoriteTargetType.fromStorage(targetType),
+            targetType = favoriteTargetTypeFromStorage(targetType),
             targetId = targetId,
             title = title,
             coverUrl = coverUrl,

@@ -10,8 +10,8 @@ import kotlinx.coroutines.withContext
 import me.thenano.yamibo.yamibo_app.Logger
 import me.thenano.yamibo.yamibo_app.ReaderFloorPageQueries
 import me.thenano.yamibo.yamibo_app.core.cache.DiskCacheFactory
+import me.thenano.yamibo.yamibo_app.core.cache.ThreadForumInfo
 import me.thenano.yamibo.yamibo_app.repository.AuthRepository
-import me.thenano.yamibo.yamibo_app.repository.ThreadRepository.ThreadCacheKey
 import me.thenano.yamibo.yamibo_app.store.auth.CookieStore
 import me.thenano.yamibo.yamibo_app.util.auth.parseCookieStringToMap
 import okio.ByteString.Companion.encodeUtf8
@@ -27,8 +27,10 @@ fun readerAccessScope(header: String): String {
     return credentials.entries.sortedBy { it.key }.joinToString(";") { "${it.key}=${it.value}" }.encodeUtf8().sha256().hex()
 }
 
+private fun threadPagePrefix(tid: ThreadId): String = "${tid.value}_"
+
 internal fun ReaderFloorPageQueries.cachedThreadPages(tid: ThreadId, author: UserId?, scope: String): List<Int> {
-    val prefix = ThreadCacheKey.keyPrefix(tid.value)
+    val prefix = threadPagePrefix(tid)
     val suffix = "_${author?.value ?: "all"}_$scope"
     val keys = try {
         getReaderPageKeys("$prefix[0-9]*$suffix").executeAsList()
@@ -41,6 +43,7 @@ internal fun ReaderFloorPageQueries.cachedThreadPages(tid: ThreadId, author: Use
 }
 
 internal class ThreadPageReads(factory: DiskCacheFactory, private val cookies: CookieStore) {
+    private val threadForums = factory.threadForums
     private val floors = factory.database.readerFloorPageQueries
     private val cache = factory.create<ThreadPage>("thread_page", maxSize = 50, expiration = 24.hours) { key ->
         // Older cache keys have no access scope or associated PID index.
@@ -55,7 +58,7 @@ internal class ThreadPageReads(factory: DiskCacheFactory, private val cookies: C
     private val pending = InFlightReads<String, YamiboResult<ThreadPage>>()
 
     private fun key(tid: ThreadId, author: UserId?, page: Int, scope: String) =
-        ThreadCacheKey(tid.value, page, author?.value).toCacheKey() + "_" + scope
+        "${threadPagePrefix(tid)}${page}_${author?.value ?: "all"}_$scope"
 
     suspend fun fetch(
         tid: ThreadId, author: UserId?, page: Int, reverse: Boolean,
@@ -68,7 +71,12 @@ internal class ThreadPageReads(factory: DiskCacheFactory, private val cookies: C
             val result = request(session).validatedThreadPage(tid, page = page, authorId = author)
             val currentSession = cookies.load().orEmpty()
             if (currentSession != session && readerAccessScope(currentSession) != scope) return@read YamiboResult.NotLoggedIn
-            if (!reverse && result is YamiboResult.Success) store(tid, author, page, scope, result.value)
+            if (result is YamiboResult.Success) {
+                val value = result.value
+                if (!reverse) store(tid, author, page, scope, value)
+                val firstAuthor = value.posts.firstOrNull { it.floor == 1 }?.author?.uid?.takeIf { it.value > 0 }
+                threadForums.remember(scope, tid, ThreadForumInfo(value.thread.forum.fid, firstAuthor, value.thread.title))
+            }
             result
         }
     }
@@ -109,6 +117,6 @@ internal class ThreadPageReads(factory: DiskCacheFactory, private val cookies: C
 
     fun clear(tid: ThreadId) {
         floors.clearThread(tid.value.toLong())
-        cache.removeByPrefix(ThreadCacheKey.keyPrefix(tid.value))
+        cache.removeByPrefix(threadPagePrefix(tid))
     }
 }

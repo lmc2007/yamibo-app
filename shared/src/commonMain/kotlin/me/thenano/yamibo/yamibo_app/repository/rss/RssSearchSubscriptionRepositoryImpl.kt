@@ -28,6 +28,7 @@ import me.thenano.yamibo.yamibo_app.repository.ForumRepository
 import me.thenano.yamibo.yamibo_app.repository.RssSearchSubscriptionRepository
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncMutationRecorder
 import me.thenano.yamibo.yamibo_app.repository.appsync.operation.SyncOperationKind
+import me.thenano.yamibo.yamibo_app.util.auth.refreshFormHash
 import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
 import me.thenano.yamibo.yamibo_app.RssSearchSubscription
 
@@ -38,13 +39,6 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
     private val mutationRecorder: AppSyncMutationRecorder?,
     private val json: Json,
 ) : RssSearchSubscriptionRepository {
-    constructor(
-        db: Database,
-        authRepository: AuthRepository,
-        forumRepository: ForumRepository,
-        json: Json = defaultRssSearchJson(),
-    ) : this(db, authRepository, forumRepository, null, json)
-
     internal constructor(
         db: Database,
         authRepository: AuthRepository,
@@ -210,7 +204,7 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
             subscription.query,
             subscription.forumId?.toInt()?.let(::ForumId),
         )
-        return when (val result = searchResult) {
+        return when (searchResult) {
             is YamiboResult.Success -> {
                 val beforeThreadIds = resultQueries
                     .getBySubscription(subscriptionId, Long.MAX_VALUE, 0)
@@ -218,10 +212,10 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
                     .map { it.threadId }
                     .toSet()
                 val now = currentTimeMillis()
-                val scopedPage = normalizeSearchPageForum(result.value, subscription.forumId?.toInt()?.let(::ForumId))
+                val scopedPage = normalizeSearchPageForum(searchResult.value, subscription.forumId?.toInt()?.let(::ForumId))
                 saveSearchPageCache(subscriptionId, scopedPage.pageNav?.currentPage ?: 1, scopedPage, now)
                 mergeResults(subscriptionId, scopedPage.threads, now, pageIndex = 1, pageForumId = scopedPage.forumId)
-                val newCount = result.value.threads.count { it.tid.value.toLong() !in beforeThreadIds }
+                val newCount = searchResult.value.threads.count { it.tid.value.toLong() !in beforeThreadIds }
                 val totalCount = resultQueries.countBySubscription(subscriptionId).executeAsOne().toInt()
                 subscriptionQueries.updateRefreshFinished(
                     lastRefreshFinishedAt = now,
@@ -235,7 +229,7 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
                 YamiboResult.Success(
                     RssSearchSubscriptionRepository.RefreshSummary(
                         subscriptionId = subscriptionId,
-                        fetchedCount = result.value.threads.size,
+                        fetchedCount = searchResult.value.threads.size,
                         newCount = newCount,
                         totalCount = totalCount,
                     )
@@ -246,13 +240,13 @@ class RssSearchSubscriptionRepositoryImpl private constructor(
                 subscriptionQueries.updateRefreshFinished(
                     lastRefreshFinishedAt = now,
                     lastRefreshStatus = RssSearchSubscriptionRepository.RefreshStatus.Failed.name,
-                    lastRefreshMessage = result.message(),
+                    lastRefreshMessage = searchResult.message(),
                     lastSearchId = subscription.lastSearchId,
                     lastTotalCount = subscription.lastTotalCount,
                     updatedAt = now,
                     id = subscriptionId,
                 )
-                if (result is YamiboResult.WafChallenge) result else YamiboResult.Failure(result.message())
+                searchResult as? YamiboResult.WafChallenge ?: YamiboResult.Failure(searchResult.message())
             }
         }
     }

@@ -75,9 +75,8 @@ class BackupWorker(
             settings.backupLastAutoBackupAt.setValue(currentTimeMillis().toString())
             notifications.showCompleted(automaticBackupSummary(file))
             Result.success()
-        } catch (cancellation: CancellationException) {
-            throw cancellation
         } catch (throwable: Throwable) {
+            if (throwable is CancellationException) throw throwable
             Logger.e("BackupWorker", "Automatic backup failed", throwable)
             notifications.showFailed(throwable.message ?: i18n("建立備份時發生錯誤"))
             Result.retry()

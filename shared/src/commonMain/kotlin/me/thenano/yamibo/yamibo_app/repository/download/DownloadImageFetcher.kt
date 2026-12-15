@@ -9,6 +9,14 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.Url
 import io.ktor.http.isSuccess
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import me.thenano.yamibo.yamibo_app.store.settings.SettingsStore
+import me.thenano.yamibo.yamibo_app.util.time.deviceLocalDay
 import me.thenano.yamibo.yamibo_app.repository.thread.readerAccessScope
 import io.ktor.http.contentType
 import com.fleeksoft.ksoup.Ksoup
@@ -16,26 +24,71 @@ import com.fleeksoft.ksoup.parser.Parser
 import me.thenano.yamibo.yamibo_app.factory.HttpClientFactory
 import me.thenano.yamibo.yamibo_app.factory.IMAGE_ACCEPT
 
+internal class DownloadQuotaExceededException : IllegalStateException("今日下載額度已用完，請明天再試。")
+
+internal class DownloadQuotaLedger(
+    private val settingsStore: SettingsStore?,
+    private val today: () -> String = ::deviceLocalDay,
+) {
+    private companion object {
+        const val KEY = "download_daily_usage"
+        val mutex = Mutex()
+    }
+
+    private var fallback = ""
+    private val usage = MutableStateFlow(read(today()))
+    val state = usage.asStateFlow()
+
+    private fun read(day: String): DailyDownloadQuota {
+        val record = settingsStore?.getString(KEY, "") ?: fallback
+        val bytes = if (record.substringBefore(':') == day) record.substringAfter(':', "").toLongOrNull() else null
+        return DailyDownloadQuota(bytes?.coerceAtLeast(0L) ?: 0L)
+    }
+
+    suspend fun refresh() = mutex.withLock { usage.value = read(today()) }
+
+    suspend fun requireAvailable() {
+        refresh()
+        if (usage.value.exhausted) throw DownloadQuotaExceededException()
+    }
+
+    // Requests already in flight can finish. Attribute their full contents to the day of completion.
+    suspend fun charge(bytes: Long) = withContext(NonCancellable) {
+        require(bytes >= 0L)
+        mutex.withLock {
+            val day = today()
+            val used = read(day).usedBytes
+            val total = used + minOf(bytes, Long.MAX_VALUE - used)
+            fallback = "$day:$total"
+            settingsStore?.putString(KEY, fallback)
+            usage.value = DailyDownloadQuota(total)
+        }
+    }
+}
+
 open class DownloadImageFetcher(
     private val cookieProvider: suspend () -> String,
     private val readFreshImage: (suspend (url: String, cookie: String) -> ByteArray?)?,
 ) {
-    constructor(cookieProvider: suspend () -> String) : this(cookieProvider, null)
+    private val client by lazy { HttpClientFactory.create() }
 
-    private val client = HttpClientFactory.create()
+    internal suspend fun fetchForDownload(url: String, quota: DownloadQuotaLedger?, forceNetwork: Boolean = false): ByteArray {
+        if (!forceNetwork) cachedImage(url)?.let { return it }
+        quota?.requireAvailable()
+        return fetch(url).also { quota?.charge(it.size.toLong()) }
+    }
 
-    suspend fun fetchForDownload(url: String): ByteArray {
-        val readerCache = readFreshImage ?: return fetch(url)
+    private suspend fun cachedImage(url: String): ByteArray? {
+        val readerCache = readFreshImage ?: return null
         val cookie = cookieProvider()
         val cached = try {
             readerCache(normalizeDownloadImageUrl(url), cookie)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
             null
         }
         return if (cached != null && readerAccessScope(cookie) == readerAccessScope(cookieProvider())) cached
-        else fetch(url)
+        else null
     }
 
     open suspend fun fetch(url: String): ByteArray {
@@ -75,26 +128,30 @@ fun isCompleteDownloadedImage(bytes: ByteArray, contentType: String?): Boolean {
 internal expect fun isReadableDownloadedBitmap(bytes: ByteArray): Boolean
 
 fun normalizeDownloadImageUrl(url: String): String {
-    val source = repairMalformedImageUri(url.trim())
+    val trimmed = url.trim()
+    if (trimmed.startsWith("data:")) return trimmed
+    val source = repairMalformedImageUri(trimmed)
     return when {
         source.startsWith("//") -> "https:$source"
-        source.contains("://") || source.startsWith("data:", ignoreCase = true) -> source
+        source.startsWith("data:", ignoreCase = true) || source.contains("://") -> source
         else -> "${YamiboRoute.Domain.build().trimEnd('/')}/${source.removePrefix("/")}"
     }
 }
 
 private fun repairMalformedImageUri(url: String): String {
     val domain = YamiboRoute.Domain.build().trimEnd('/')
+    val offset = domain.length + 1
     val repaired = when {
         url.startsWith("http://data:image/", ignoreCase = true) -> url.substring("http://".length)
         url.startsWith("https://data:image/", ignoreCase = true) -> url.substring("https://".length)
-        url.startsWith("$domain/yamibo-image://") -> url.removePrefix("$domain/")
-        url.startsWith("$domain/content://") -> url.removePrefix("$domain/")
-        url.startsWith("$domain/file://") -> url.removePrefix("$domain/")
-        url.startsWith("$domain/data:", ignoreCase = true) -> url.substring(domain.length + 1)
+        url.getOrNull(domain.length) != '/' -> url
+        url.startsWith(domain, ignoreCase = true) && url.startsWith("data:", offset, ignoreCase = true) ->
+            url.substring(offset)
+        url.startsWith(domain) && (url.startsWith("yamibo-image://", offset) ||
+            url.startsWith("content://", offset) || url.startsWith("file://", offset)) -> url.substring(offset)
         else -> url
     }
-    return if (repaired.startsWith("data:", ignoreCase = true)) {
+    return if (repaired.startsWith("data:", ignoreCase = true) && !repaired.startsWith("data:")) {
         "data:${repaired.substring("data:".length)}"
     } else {
         repaired

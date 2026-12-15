@@ -55,31 +55,20 @@ class CrashReportActivity : Activity() {
             setTextColor(ink)
             content.addView(this)
         }
-        fun action(value: String, click: (() -> Unit)? = null) =
+        fun action(value: String, click: ((Button) -> Unit)? = null) =
             Button(this, null, android.R.attr.borderlessButtonStyle).apply {
                 this.text = value
                 isAllCaps = false
                 isEnabled = click != null
                 setTextColor(if (isEnabled) actionColor else inkColor.copy(alpha = .5f).toArgb())
-                if (click != null) setOnClickListener { click() }
+                if (click != null) setOnClickListener { click(this) }
             }
         label("App 意外關閉", 21f).setTypeface(null, Typeface.BOLD)
         label("可以複製這次的日誌，協助開發者找出原因。", 15f)
             .setPadding(0, dp(8), 0, 0)
         label(text.substringAfter("\n\n").lineSequence().firstOrNull().orEmpty().take(180), 15f)
             .setPadding(0, dp(10), 0, dp(4))
-        lateinit var details: ScrollView
-        lateinit var toggle: Button
-        fun showDetails() {
-            toggle.text = if (expanded) "收起日誌" else "查看日誌"
-            details.visibility = if (expanded) View.VISIBLE else View.GONE
-        }
-        toggle = action("查看日誌") {
-            expanded = !expanded
-            showDetails()
-        }
-        content.addView(toggle)
-        details = ScrollView(this).apply {
+        val details = ScrollView(this).apply {
             setBackgroundColor(scheme.creamBackground.toInt())
             addView(TextView(this@CrashReportActivity).apply {
                 this.text = text
@@ -90,10 +79,23 @@ class CrashReportActivity : Activity() {
                 setPadding(dp(10), dp(10), dp(10), dp(10))
             })
         }
+        fun showDetails(toggle: Button) {
+            toggle.text = if (expanded) "收起日誌" else "查看日誌"
+            details.visibility = if (expanded) View.VISIBLE else View.GONE
+        }
+        val toggle = action("查看日誌") { button ->
+            expanded = !expanded
+            showDetails(button)
+        }
+        content.addView(toggle)
         content.addView(details, -1, minOf(dp(230), resources.displayMetrics.heightPixels / 4))
-        showDetails()
-        content.addView(action("上傳給開發者"))
-        val actions = LinearLayout(this).apply { gravity = Gravity.END }
+        showDetails(toggle)
+        val actions = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        fun addAction(button: Button, weight: Float) {
+            button.setPadding(dp(4), button.paddingTop, dp(4), button.paddingBottom)
+            actions.addView(button, LinearLayout.LayoutParams(0, WRAP_CONTENT, weight))
+        }
+        addAction(action("上傳給開發者"), 4f)
         val copy = action("複製日誌") {
             getSystemService(ClipboardManager::class.java)
                 .setPrimaryClip(ClipData.newPlainText("Yamibo 崩潰日誌", text))
@@ -101,8 +103,8 @@ class CrashReportActivity : Activity() {
                 Toast.makeText(this, "已複製日誌", Toast.LENGTH_SHORT).show()
             }
         }
-        actions.addView(copy)
-        actions.addView(action("關閉") { finish() })
+        addAction(copy, 3f)
+        addAction(action("關閉") { finish() }, 2f)
         content.addView(actions)
         setContentView(ScrollView(this).apply { addView(content) })
         window.setBackgroundDrawable(GradientDrawable().apply {

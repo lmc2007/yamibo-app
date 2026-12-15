@@ -45,25 +45,13 @@ interface ReadHistoryRepository {
 
     enum class ThreadEntryType {
         Normal,
-        Novel;
-
-        companion object {
-            fun fromStorage(value: String?): ThreadEntryType {
-                return entries.firstOrNull { it.name == value } ?: Normal
-            }
-        }
+        Novel,
     }
 
     enum class ThreadHistoryOrigin {
         Direct,
         TagCatalog,
-        RssCatalog;
-
-        companion object {
-            fun fromStorage(value: String?): ThreadHistoryOrigin {
-                return entries.firstOrNull { it.name == value } ?: Direct
-            }
-        }
+        RssCatalog,
     }
 
     /** Full reading history entry with anchor-based positioning data */
@@ -114,34 +102,7 @@ interface ReadHistoryRepository {
     suspend fun getLastVisitTimes(
         lookups: Collection<LastVisitLookup>,
         isMangaMode: Boolean,
-    ): Map<Long, Long> {
-        return buildMap {
-            lookups.forEach { lookup ->
-                val lastVisitTime = when (lookup.targetType) {
-                    FavoriteStoreRepository.FavoriteTargetType.ThreadNormal -> getPosition(
-                        ThreadId(lookup.targetId.toInt()),
-                        ThreadEntryType.Normal,
-                    )?.lastVisitTime
-                    FavoriteStoreRepository.FavoriteTargetType.ThreadNovel -> getPosition(
-                        ThreadId(lookup.targetId.toInt()),
-                        ThreadEntryType.Novel,
-                        lookup.authorId,
-                    )?.lastVisitTime
-                    FavoriteStoreRepository.FavoriteTargetType.TagManga -> if (isMangaMode) {
-                        getTagMangaReaderModeHistoryPosition(TagId(lookup.targetId.toInt()))?.lastVisitTime
-                    } else {
-                        getTagCatalogThreadHistoryPosition(TagId(lookup.targetId.toInt()))?.lastVisitTime
-                    }
-                    FavoriteStoreRepository.FavoriteTargetType.RssSearch -> if (isMangaMode) {
-                        getRssSearchReaderModeHistoryPosition(lookup.targetId)?.lastVisitTime
-                    } else {
-                        getRssCatalogThreadHistoryPosition(lookup.targetId)?.lastVisitTime
-                    }
-                }
-                put(lookup.itemId, lastVisitTime ?: 0L)
-            }
-        }
-    }
+    ): Map<Long, Long>
 
     /** Get a page of history entries (newest first) */
     suspend fun getHistoryPage(page: Int, pageSize: Int = 20): List<ThreadReadingHistory>
@@ -190,30 +151,9 @@ interface ReadHistoryRepository {
         filters: Set<HistoryFilter>,
         page: Int,
         pageSize: Int = 20,
-    ): List<AnyReadingHistory> {
-        val normalized = filters.filterNot { it == HistoryFilter.All }.toSet()
-        if (normalized.isEmpty()) return getCombinedHistoryPage(page, pageSize)
-        val offset = (page - 1).coerceAtLeast(0) * pageSize
-        val perFilterLimit = offset + pageSize
-        val items = mutableListOf<AnyReadingHistory>()
-        for (filter in normalized) {
-            items += getCombinedHistoryPageByFilter(filter, page = 1, pageSize = perFilterLimit)
-        }
-        return items
-            .sortedByDescending { it.lastVisitTime }
-            .drop(offset)
-            .take(pageSize)
-    }
+    ): List<AnyReadingHistory>
 
-    suspend fun getCombinedHistoryCountByFilters(filters: Set<HistoryFilter>): Long {
-        val normalized = filters.filterNot { it == HistoryFilter.All }.toSet()
-        if (normalized.isEmpty()) return getCombinedHistoryCount()
-        var total = 0L
-        for (filter in normalized) {
-            total += getCombinedHistoryCountByFilter(filter)
-        }
-        return total
-    }
+    suspend fun getCombinedHistoryCountByFilters(filters: Set<HistoryFilter>): Long
 
     /** Search combined history entries by title/tag (newest first) */
     suspend fun searchCombinedHistory(query: String, page: Int, pageSize: Int = 20): List<AnyReadingHistory>
@@ -256,13 +196,12 @@ interface ReadHistoryRepository {
     suspend fun getLatestImagePosition(tid: ThreadId): ImageReadingHistory?
 
     /** Rejoin a catalog position with the image snapshot saved by the same reader observation. */
-    suspend fun getImagePositionAt(tid: ThreadId, observedAt: Long): ImageReadingHistory? =
-        getLatestImagePosition(tid)?.takeIf { it.lastVisitTime == observedAt }
+    suspend fun getImagePositionAt(tid: ThreadId, observedAt: Long): ImageReadingHistory?
 
     /** Run the caller's chapter reset with the matching snapshot deletion in the same database transaction. */
     suspend fun deleteImagePositionAt(
         tid: ThreadId, observedAt: Long, applyDelete: (ImageReadingHistory, () -> Unit) -> Unit,
-    ): Boolean = false
+    ): Boolean
 
     /** Save or update a position for an image reading session */
     suspend fun saveImagePosition(history: ImageReadingHistory)
@@ -375,12 +314,12 @@ interface ReadHistoryRepository {
     suspend fun deleteRssCatalogThreadHistory(subscriptionId: Long)
 
     /** Complete backing-table snapshots used to build atomic AppSync delete batches. */
-    suspend fun getAllImageHistoryForSync(): List<ImageReadingHistory> = emptyList()
-    suspend fun getAllTagMangaHistoryForSync(): List<TagMangaReadingHistory> = emptyList()
-    suspend fun getAllTagCatalogHistoryForSync(): List<TagCatalogReadingHistory> = emptyList()
-    suspend fun getAllRssSearchHistoryForSync(): List<RssSearchReadingHistory> = emptyList()
-    suspend fun getAllRssCatalogHistoryForSync(): List<RssCatalogReadingHistory> = emptyList()
+    suspend fun getAllImageHistoryForSync(): List<ImageReadingHistory>
+    suspend fun getAllTagMangaHistoryForSync(): List<TagMangaReadingHistory>
+    suspend fun getAllTagCatalogHistoryForSync(): List<TagCatalogReadingHistory>
+    suspend fun getAllRssSearchHistoryForSync(): List<RssSearchReadingHistory>
+    suspend fun getAllRssCatalogHistoryForSync(): List<RssCatalogReadingHistory>
 
     /** Resolves a device-local RSS row id to the subscription's cloud identity. */
-    suspend fun getRssSubscriptionSyncId(subscriptionId: Long): String? = null
+    suspend fun getRssSubscriptionSyncId(subscriptionId: Long): String?
 }

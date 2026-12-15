@@ -2,33 +2,33 @@
 
 package me.thenano.yamibo.yamibo_app
 
-import me.thenano.yamibo.yamibo_app.store.auth.UserStore
+import me.thenano.yamibo.yamibo_app.core.cache.DiskCacheFactory
+import me.thenano.yamibo.yamibo_app.navigation.NativeNavigationBridge
 import me.thenano.yamibo.yamibo_app.repository.servernotice.ForumErrorMessageResolver
 import me.thenano.yamibo.yamibo_app.repository.servernotice.DefaultServerNoticeRepository
 import me.thenano.yamibo.yamibo_app.repository.servernotice.ServerNoticeStore
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
+import me.thenano.yamibo.yamibo_app.repository.tag.TagRepositoryImpl
+import me.thenano.yamibo.yamibo_app.thread.reader.IThreadReaderScreen
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.window.ComposeUIViewController
 import io.github.littlesurvival.YamiboClient
 import io.github.littlesurvival.core.YamiboResult
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import me.thenano.yamibo.yamibo_app.db.DatabaseFactory
 import me.thenano.yamibo.yamibo_app.favorite.sync.FavoriteSyncRunner
 import me.thenano.yamibo.yamibo_app.favorite.sync.IOSBackgroundTaskRepository
 import me.thenano.yamibo.yamibo_app.favorite.updates.FavoriteUpdateRunner
 import me.thenano.yamibo.yamibo_app.favorite.updates.IOSFavoriteUpdateScheduler
-import me.thenano.yamibo.yamibo_app.feedback.AppFeedbackController
 import me.thenano.yamibo.yamibo_app.i18n.i18n
 import me.thenano.yamibo.yamibo_app.navigation.LocalNavigator
 import me.thenano.yamibo.yamibo_app.navigation.rememberRestorableNavigator
@@ -42,34 +42,25 @@ import me.thenano.yamibo.yamibo_app.repository.*
 import me.thenano.yamibo.yamibo_app.repository.localnovel.IOSLocalNovelRepository
 import me.thenano.yamibo.yamibo_app.repository.localnovel.PlatformFileOperations
 import me.thenano.yamibo.yamibo_app.repository.forumnovel.IOSForumNovelShelfRepository
+import me.thenano.yamibo.yamibo_app.repository.sign.SignRepositoryImpl
+import me.thenano.yamibo.yamibo_app.store.sign.DatabaseSignStatusStore
 import me.thenano.yamibo.yamibo_app.repository.backup.BackupRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudAccountRepository
 import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudApiClient
 import me.thenano.yamibo.yamibo_app.repository.pancloud.PanCloudBackupStorageProvider
 import me.thenano.yamibo.yamibo_app.factory.HttpClientFactory
 import me.thenano.yamibo.yamibo_app.repository.appsync.AppSyncService
-import me.thenano.yamibo.yamibo_app.repository.appsync.bookMarkRepository
-import me.thenano.yamibo.yamibo_app.repository.appsync.detailNoteRepository
-import me.thenano.yamibo.yamibo_app.repository.appsync.favoriteStoreRepository
-import me.thenano.yamibo.yamibo_app.repository.appsync.favoriteUpdateRepository
 import me.thenano.yamibo.yamibo_app.repository.appsync.operationRecordingSettingsStore
-import me.thenano.yamibo.yamibo_app.repository.appsync.readHistoryRepository
-import me.thenano.yamibo.yamibo_app.repository.appsync.rssSearchSubscriptionRepository
 import me.thenano.yamibo.yamibo_app.repository.chineseconversion.createChineseConversionRepository
+import me.thenano.yamibo.yamibo_app.util.auth.setNativeCookies
 import me.thenano.yamibo.yamibo_app.util.readerDownloadImageFetcher
-import me.thenano.yamibo.yamibo_app.repository.download.DownloadRepositoryImpl
+import me.thenano.yamibo.yamibo_app.repository.download.DownloadRuntime
 import me.thenano.yamibo.yamibo_app.repository.download.IOSDownloadStorageProvider
-import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteShareRepositoryImpl
-import me.thenano.yamibo.yamibo_app.repository.favorite.FavoriteSyncRepositoryImpl
-import me.thenano.yamibo.yamibo_app.repository.contentcover.ContentCoverRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.font.DefaultFontRepository
 import me.thenano.yamibo.yamibo_app.repository.font.IOSFontPlatform
 import me.thenano.yamibo.yamibo_app.repository.appupdate.DefaultAppUpdateRepository
 import me.thenano.yamibo.yamibo_app.repository.inapplinknavigation.DefaultInAppLinkNavigationRepository
 import me.thenano.yamibo.yamibo_app.repository.settings.AppSettingsRepository
-import me.thenano.yamibo.yamibo_app.repository.settings.MangaReaderSettingsRepository
-import me.thenano.yamibo.yamibo_app.repository.settings.NovelReaderSettingsRepository
-import me.thenano.yamibo.yamibo_app.repository.settings.createImageReaderModeOverrideRepository
 import me.thenano.yamibo.yamibo_app.repository.userspace.BlogRepositoryImpl
 import me.thenano.yamibo.yamibo_app.repository.userspace.UserSpaceRepositoryImpl
 import me.thenano.yamibo.yamibo_app.store.IOSCookieStore
@@ -77,9 +68,7 @@ import me.thenano.yamibo.yamibo_app.store.IOSForumFavoriteStore
 import me.thenano.yamibo.yamibo_app.store.IOSUserStore
 import me.thenano.yamibo.yamibo_app.store.settings.IOSSettingsStore
 import me.thenano.yamibo.yamibo_app.update.IOSAppUpdatePlatform
-import me.thenano.yamibo.yamibo_app.task.AppTaskManager
 import me.thenano.yamibo.yamibo_app.util.state
-import me.thenano.yamibo.yamibo_app.confirmation.AppConfirmationController
 import me.thenano.yamibo.yamibo_app.appsync.IOSAppSyncBackgroundScheduler
 import me.thenano.yamibo.yamibo_app.appsync.AppSyncLifecycleController
 import me.thenano.yamibo.yamibo_app.appsync.attachIOSAppSyncLifecycle
@@ -89,29 +78,14 @@ fun MainViewController() = ComposeUIViewController {
     /** Navigator Logic */
     val navigator = rememberRestorableNavigator()
     DisposableEffect(navigator) {
-        me.thenano.yamibo.yamibo_app.navigation.NativeNavigationBridge.onBack = { navigator.dispatchBack() }
-        me.thenano.yamibo.yamibo_app.navigation.NativeNavigationBridge.canGoBack = { navigator.stack.size > 1 }
+        NativeNavigationBridge.onBack = { navigator.dispatchBack() }
+        NativeNavigationBridge.canGoBack = { navigator.stack.size > 1 }
         onDispose {
-            me.thenano.yamibo.yamibo_app.navigation.NativeNavigationBridge.onBack = null
-            me.thenano.yamibo.yamibo_app.navigation.NativeNavigationBridge.canGoBack = null
+            NativeNavigationBridge.onBack = null
+            NativeNavigationBridge.canGoBack = null
         }
     }
-    val appCoroutineScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.Main) }
-    val appFeedbackController = remember { AppFeedbackController() }
-    val appConfirmationController = remember(appCoroutineScope) {
-        AppConfirmationController(appCoroutineScope)
-    }
-    val appTaskManager = remember(appCoroutineScope, appFeedbackController) {
-        AppTaskManager(appCoroutineScope, appFeedbackController)
-    }
-    DisposableEffect(appCoroutineScope, appFeedbackController, appConfirmationController) {
-        onDispose {
-            appConfirmationController.close()
-            appFeedbackController.close()
-            appCoroutineScope.cancel()
-        }
-    }
-
+    val windowServices = rememberAppWindowServices()
     /** Store Logic */
     val cookieStore = remember { IOSCookieStore() }
     val userStore = remember { IOSUserStore() }
@@ -149,15 +123,13 @@ fun MainViewController() = ComposeUIViewController {
     val settingsStore = remember {
         appSyncService.operationRecordingSettingsStore(appDatabase, rawSettingsStore)
     }
-    val appSettingsRepository = remember { AppSettingsRepository(settingsStore) }
-    val novelReaderSettingsRepository = remember { NovelReaderSettingsRepository(settingsStore) }
-    val mangaReaderSettingsRepository = remember { MangaReaderSettingsRepository(settingsStore) }
-    val imageReaderModeOverrideRepository = remember {
-        createImageReaderModeOverrideRepository(settingsStore, appDatabase.takeIf { appSyncService != null })
-    }
+    val readerSettings = remember { ReaderSettings(settingsStore, appDatabase.takeIf { appSyncService != null }) }
+    val appSettingsRepository = readerSettings.appSettingsRepository
+    val novelReaderSettingsRepository = readerSettings.novelReaderSettingsRepository
+    val mangaReaderSettingsRepository = readerSettings.mangaReaderSettingsRepository
     remember(appSyncService, appSettingsRepository, novelReaderSettingsRepository, mangaReaderSettingsRepository) {
         appSyncService?.registerSyncableSettings(
-            listOf(appSettingsRepository, novelReaderSettingsRepository, mangaReaderSettingsRepository),
+            readerSettings.registries,
         )
     }
     val fontRepository = remember {
@@ -175,7 +147,7 @@ fun MainViewController() = ComposeUIViewController {
             true
         )
         val cacheDir = paths.first() as String
-        me.thenano.yamibo.yamibo_app.core.cache.DiskCacheFactory(dbFactory, cacheDirPath = cacheDir, database = appDatabase)
+        DiskCacheFactory(dbFactory, cacheDirPath = cacheDir, database = appDatabase)
     }
 
     val forumRepository = remember {
@@ -185,42 +157,17 @@ fun MainViewController() = ComposeUIViewController {
     val userSpaceRepository = remember { UserSpaceRepositoryImpl(cookieStore, yamiboClient, diskCacheFactory) }
     val blogRepository = remember { BlogRepositoryImpl(cookieStore, yamiboClient, diskCacheFactory) }
     val chineseConversionRepository = remember { createChineseConversionRepository() }
-    val tagRepository = remember { IOSTagRepository(cookieStore, yamiboClient, diskCacheFactory) }
-    val favoriteRepository = remember { appSyncService.favoriteStoreRepository(appDatabase) }
-    val detailNoteRepository = remember { appSyncService.detailNoteRepository(appDatabase) }
-    val bookMarkRepository = remember { appSyncService.bookMarkRepository(appDatabase) }
+    val tagRepository = remember { TagRepositoryImpl(cookieStore, yamiboClient, diskCacheFactory) { setNativeCookies(it) } }
     val remoteFavoriteRepository = remember { IOSFavoriteRepository(cookieStore, yamiboClient) }
-    val favoriteSyncRepository = remember {
-        FavoriteSyncRepositoryImpl(
-            db = appDatabase,
-            authRepository = authRepository,
-            favoriteRepository = remoteFavoriteRepository,
-            localFavoriteRepository = favoriteRepository,
-            threadRepository = threadRepository,
+    val repositories = remember {
+        AppRepositories(
+            appDatabase, settingsStore, appSyncService, authRepository, forumRepository,
+            threadRepository, tagRepository, remoteFavoriteRepository,
         )
     }
-    val rssSearchSubscriptionRepository = remember {
-        appSyncService.rssSearchSubscriptionRepository(
-            db = appDatabase,
-            authRepository = authRepository,
-            forumRepository = forumRepository,
-        )
-    }
-    val favoriteShareRepository = remember {
-        FavoriteShareRepositoryImpl(
-            favoriteRepository = favoriteRepository,
-            rssRepository = rssSearchSubscriptionRepository,
-        )
-    }
-    val favoriteUpdateRepository = remember {
-        appSyncService.favoriteUpdateRepository(
-            db = appDatabase,
-            localFavoriteRepository = favoriteRepository,
-            threadRepository = threadRepository,
-            tagRepository = tagRepository,
-            rssSearchSubscriptionRepository = rssSearchSubscriptionRepository,
-        )
-    }
+    val favoriteSyncRepository = repositories.favoriteSyncRepository
+    val favoriteUpdateRepository = repositories.favoriteUpdateRepository
+    val rssSearchSubscriptionRepository = repositories.rssSearchSubscriptionRepository
     val backgroundTaskRepository = remember { IOSBackgroundTaskRepository(favoriteSyncRepository) }
     val favoriteSyncRunner = remember {
         FavoriteSyncRunner(
@@ -252,7 +199,7 @@ fun MainViewController() = ComposeUIViewController {
         BackupRepositoryImpl(
             db = appDatabase,
             settingsStore = settingsStore,
-            settingsRegistries = listOf(appSettingsRepository, novelReaderSettingsRepository, mangaReaderSettingsRepository),
+            settingsRegistries = readerSettings.registries,
             storageProvider = backupStorageProvider,
             appVersionCode = AppVersion.VersionCode.toInt(),
             currentSmartComicOwner = { authRepository.currentUser()?.uid?.value?.toLong() },
@@ -269,7 +216,7 @@ fun MainViewController() = ComposeUIViewController {
         BackupRepositoryImpl(
             db = appDatabase,
             settingsStore = settingsStore,
-            settingsRegistries = listOf(appSettingsRepository, novelReaderSettingsRepository, mangaReaderSettingsRepository),
+            settingsRegistries = readerSettings.registries,
             storageProvider = PanCloudBackupStorageProvider(panCloudApiClient, panCloudAccountRepository),
             appVersionCode = AppVersion.VersionCode.toInt(),
             currentSmartComicOwner = { authRepository.currentUser()?.uid?.value?.toLong() },
@@ -282,17 +229,27 @@ fun MainViewController() = ComposeUIViewController {
 
     val imageContext = coil3.compose.LocalPlatformContext.current
     val downloadRepository = remember {
-        DownloadRepositoryImpl(
-            accountId = { authRepository.currentUser()?.uid?.value ?: 0 },
-            accessRevision = { UserStore.accountRevision + appSettingsRepository.backupFolderRevision },
+        DownloadRuntime.acquire(
+            settings = appSettingsRepository,
+            settingsStore = rawSettingsStore,
+            accountId = userStore::currentUid,
             threadRepository = threadRepository,
             tagRepository = tagRepository,
             rssRepository = rssSearchSubscriptionRepository,
-            storageProvider = IOSDownloadStorageProvider(appSettingsRepository),
+            createStorage = { folderUri -> IOSDownloadStorageProvider(folderUri) },
             database = diskCacheFactory.database,
             cacheDirectory = diskCacheFactory.rootCacheDir / "downloads",
-            imageFetcher = readerDownloadImageFetcher(imageContext) { cookieStore.load().orEmpty() },
+            createImageFetcher = { readerDownloadImageFetcher(imageContext) { cookieStore.load().orEmpty() } },
         )
+    }
+    LaunchedEffect(downloadRepository) {
+        withFrameNanos { }
+        downloadRepository.preloadStoredIndexKey()
+    }
+    // Verify the shelf while the explicitly requested offline reader is being composed.
+    LaunchedEffect(navigator, downloadRepository) {
+        snapshotFlow { (navigator.stack.lastOrNull() as? IThreadReaderScreen)?.offlineOnly == true }
+            .collect { offline -> if (offline) downloadRepository.prepareOfflineReader() }
     }
     val backupScheduler = remember { IOSBackupScheduler() }
     val appSyncBackgroundScheduler = remember { IOSAppSyncBackgroundScheduler() }
@@ -303,7 +260,7 @@ fun MainViewController() = ComposeUIViewController {
         attachIOSAppSyncLifecycle(appSyncLifecycleController)
         onDispose { detachIOSAppSyncLifecycle(appSyncLifecycleController) }
     }
-    androidx.compose.runtime.LaunchedEffect(backupRepository) {
+    LaunchedEffect(backupRepository) {
         diskCacheFactory.backupStorageUsageProvider = { backupRepository.getBackupStorageBytes() }
     }
     val backgroundAccessRepository = remember { IOSBackgroundAccessRepository() }
@@ -313,22 +270,14 @@ fun MainViewController() = ComposeUIViewController {
             appSettingsRepository.forumReadingMode(fid).getValue()
         }
     }
-    val readHistoryRepository = remember {
-        appSyncService.readHistoryRepository(IOSReadHistoryRepository(appDatabase))
-    }
-    val chapterStateRepository = remember { me.thenano.yamibo.yamibo_app.repository.chapterstate.ChapterStateRepositoryImpl.withAppSync(appDatabase, appSyncService) }
-    val contentCoverRepository = remember {
-        ContentCoverRepositoryImpl(appDatabase, settingsStore)
-    }
     val signRepository = remember {
-        IOSSignRepository(
-            dbFactory = dbFactory,
+        SignRepositoryImpl(
+            signStatusStore = DatabaseSignStatusStore(appDatabase),
             authRepository = authRepository,
             appSettingsRepository = appSettingsRepository,
             yamiboClient = yamiboClient,
         )
     }
-    val themeRepository = remember { IOSThemeRepository() }
     val localNovelRepository = remember { IOSLocalNovelRepository(dbFactory) }
     val platformFileOps = remember { PlatformFileOperations() }
     val forumNovelShelfRepository = remember { IOSForumNovelShelfRepository(dbFactory) }
@@ -342,19 +291,12 @@ fun MainViewController() = ComposeUIViewController {
     val messageNotificationScheduler = remember { IOSMessageNotificationScheduler() }
 
     /** Provide Repositories */
-    CompositionLocalProvider(
-        LocalAppCoroutineScope provides appCoroutineScope,
-        LocalAppFeedbackController provides appFeedbackController,
-        LocalAppConfirmationController provides appConfirmationController,
-        LocalAppTaskManager provides appTaskManager,
+    ProvideAppRepositories(
+        windowServices, readerSettings, repositories,
         LocalNavigator provides navigator,
-        LocalAuthRepository provides authRepository,
-        LocalAppSyncService provides appSyncService,
         LocalAppSyncBackgroundScheduler provides appSyncBackgroundScheduler,
         LocalAppUpdateRepository provides appUpdateRepository,
         LocalForumErrorMessageResolver provides errorMessages,
-        LocalForumRepository provides forumRepository,
-        LocalThreadRepository provides threadRepository,
         LocalInAppLinkNavigationRepository provides inAppLinkNavigationRepository,
         LocalUserSpaceRepository provides userSpaceRepository,
         LocalBlogRepository provides blogRepository,
@@ -364,39 +306,22 @@ fun MainViewController() = ComposeUIViewController {
         LocalBackupScheduler provides backupScheduler,
         LocalDownloadRepository provides downloadRepository,
         LocalChineseConversionRepository provides chineseConversionRepository,
-        LocalDetailNoteRepository provides detailNoteRepository,
-        LocalBookMarkRepository provides bookMarkRepository,
-        LocalFavoriteRepository provides favoriteRepository,
-        LocalFavoriteShareRepository provides favoriteShareRepository,
-        LocalRemoteFavoriteRepository provides remoteFavoriteRepository,
-        LocalFavoriteSyncRepository provides favoriteSyncRepository,
         LocalFavoriteSyncRunner provides favoriteSyncRunner,
-        LocalFavoriteUpdateRepository provides favoriteUpdateRepository,
         LocalFavoriteUpdateRunner provides favoriteUpdateRunner,
-        LocalRssSearchSubscriptionRepository provides rssSearchSubscriptionRepository,
         LocalFontRepository provides fontRepository,
         LocalBackgroundAccessRepository provides backgroundAccessRepository,
         LocalNovelThreadCacheRepository provides novelCacheRepository,
-        LocalReadHistoryRepository provides readHistoryRepository,
-        LocalChapterStateRepository provides chapterStateRepository,
-        LocalContentCoverRepository provides contentCoverRepository,
         LocalSignRepository provides signRepository,
-        LocalThemeRepository provides themeRepository,
         LocalLocalNovelRepository provides localNovelRepository,
         LocalPlatformFileOperations provides platformFileOps,
         LocalForumNovelShelfRepository provides forumNovelShelfRepository,
-        LocalTagRepository provides tagRepository,
-        LocalAppSettingsRepository provides appSettingsRepository,
         LocalDiskCacheFactory provides diskCacheFactory,
-        LocalNovelReaderSettingsRepository provides novelReaderSettingsRepository,
-        LocalMangaReaderSettingsRepository provides mangaReaderSettingsRepository,
-        LocalImageReaderModeOverrideRepository provides imageReaderModeOverrideRepository,
         LocalSignReminderScheduler provides signReminderScheduler,
     ) {
         val messageNotificationEnabled = appSettingsRepository.messageNotificationEnabled.state()
         val messageNotificationInterval = appSettingsRepository.messageNotificationInterval.state()
 
-        androidx.compose.runtime.LaunchedEffect(messageNotificationEnabled, messageNotificationInterval) {
+        LaunchedEffect(messageNotificationEnabled, messageNotificationInterval) {
             messageNotificationScheduler.setEnabled(
                 enabled = messageNotificationEnabled,
                 interval = messageNotificationInterval,

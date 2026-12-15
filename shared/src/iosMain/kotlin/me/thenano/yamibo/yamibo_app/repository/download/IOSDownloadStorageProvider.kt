@@ -23,20 +23,54 @@ import okio.Path
 import okio.Path.Companion.toPath
 import okio.buffer
 import okio.use
+import kotlinx.coroutines.flow.MutableStateFlow
+import platform.Foundation.*
 import platform.Foundation.NSDocumentDirectory
 import platform.Foundation.NSSearchPathForDirectoriesInDomains
 import platform.Foundation.NSUserDomainMask
 
+// Preserve the URL object carrying the picker's security scope for this session and retries.
+private val selectedTransfer = MutableStateFlow<Pair<String, NSURL>?>(null)
+
+fun retainLibraryTransferFolder(url: NSURL): String =
+    NSUUID().UUIDString.also { selectedTransfer.value = it to url }
+
 class IOSDownloadStorageProvider(
-    private val appSettingsRepository: AppSettingsRepository,
+    private val folderUri: () -> String,
     private val json: Json = Json { ignoreUnknownKeys = true },
 ) : DownloadStorageProvider {
+    constructor(appSettingsRepository: AppSettingsRepository, json: Json = Json { ignoreUnknownKeys = true }) :
+        this(appSettingsRepository.backupFolderUri::getValue, json)
+
     private val fileSystem = FileSystem.SYSTEM
 
     override suspend fun getSelectedFolderLabel(): String? =
         runCatching { selectedFolder().name }.getOrNull()
 
     private val documentsDir by lazy { resolveIosStorageFolder("").parent!! }
+
+    override val libraryKeys: LibraryKeys = IOSLibraryKeys
+
+    override fun hasOfflineLibrary(): Boolean = fileSystem.metadataOrNull(rootDir() / "library")?.isDirectory == true
+
+    override suspend fun <T> withTransferFolder(folder: String, exporting: Boolean, block: suspend (OfflineFiles) -> T): T {
+        val url = checkNotNull(selectedTransfer.value?.takeIf { it.first == folder }?.second)
+        val scoped = url.startAccessingSecurityScopedResource()
+        try {
+            val root = fileSystem.canonicalize(checkNotNull(url.path).toPath())
+            check(fileSystem.metadata(root).isDirectory)
+            val library = selectedFolder() / "YamiboDownloads" / "library"
+            require(!exporting || !fileSystem.exists(library) || root != fileSystem.canonicalize(library)) {
+                "目標已有書庫，請選擇其他資料夾"
+            }
+            return block(PathOfflineFiles(fileSystem, writable = exporting) { storage ->
+                check(storage == folder)
+                root
+            })
+        } finally {
+            if (scoped) url.stopAccessingSecurityScopedResource()
+        }
+    }
 
     override val offlineFiles: OfflineFiles = PathOfflineFiles(fileSystem) { storage ->
         val folder = selectedFolder()
@@ -270,7 +304,7 @@ class IOSDownloadStorageProvider(
 
     private fun rootDir(): Path = selectedFolder() / "YamiboDownloads"
 
-    private fun selectedFolder(): Path = resolveIosStorageFolder(appSettingsRepository.backupFolderUri.getValue())
+    private fun selectedFolder(): Path = resolveIosStorageFolder(folderUri())
 
     private companion object {
         const val TAG = "IOSDownloadStorageProvider"

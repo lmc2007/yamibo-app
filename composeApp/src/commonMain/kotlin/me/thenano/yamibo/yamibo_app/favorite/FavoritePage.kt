@@ -1,6 +1,7 @@
 package me.thenano.yamibo.yamibo_app.favorite
 
 
+import me.thenano.yamibo.yamibo_app.favorite.sync.FavoriteSyncRunner
 import me.thenano.yamibo.yamibo_app.forum.rememberForumThreadOpener
 import me.thenano.yamibo.yamibo_app.forum.ForumThreadOpener
 import androidx.compose.foundation.background
@@ -38,14 +39,17 @@ import me.thenano.yamibo.yamibo_app.performance.LatestLoadGeneration
 import me.thenano.yamibo.yamibo_app.profile.settings.access.IBackgroundAccessSetupScreen
 import me.thenano.yamibo.yamibo_app.profile.settings.ISettingsCategoryScreen
 import me.thenano.yamibo.yamibo_app.repository.FavoriteShareRepository
+import me.thenano.yamibo.yamibo_app.repository.FavoriteStoreRepository
 import me.thenano.yamibo.yamibo_app.repository.FavoriteStoreRepository.*
 import me.thenano.yamibo.yamibo_app.repository.FavoriteSyncRepository.FavoriteSyncState
 import me.thenano.yamibo.yamibo_app.repository.ReadHistoryRepository
 import me.thenano.yamibo.yamibo_app.repository.settings.FavoriteSortMode
+import me.thenano.yamibo.yamibo_app.task.AppTaskKey
 import me.thenano.yamibo.yamibo_app.thread.detail.rss.IRssSearchSubscriptionDetailScreen
 import me.thenano.yamibo.yamibo_app.thread.detail.tag.ITagDetailScreen
 import me.thenano.yamibo.yamibo_app.util.state
 import me.thenano.yamibo.yamibo_app.util.time.currentTimeMillis
+import kotlin.time.Duration.Companion.milliseconds
 
 internal sealed interface FavoritePageState {
     data object Loading : FavoritePageState
@@ -264,7 +268,7 @@ fun FavoritePage() {
         }
     }
 
-    fun handleSyncRejected(result: me.thenano.yamibo.yamibo_app.favorite.sync.FavoriteSyncRunner.LaunchResult.Rejected) {
+    fun handleSyncRejected(result: FavoriteSyncRunner.LaunchResult.Rejected) {
         showSnackbarMessage(result.reason)
         if (result.requiresBackgroundAccessSetup) {
             navigator.navigate(IBackgroundAccessSetupScreen())
@@ -275,8 +279,6 @@ fun FavoritePage() {
         val generation = loadGeneration.begin()
         favoriteHistoryLoadPerf("favorite", generation, "request_start", "preferredCategoryId=$preferredCategoryId")
         val currentSelectedCategoryId = (state as? FavoritePageState.Ready)?.selectedCategoryId
-        val activeSortMode = sortMode
-        val activeSortDescending = sortDescending
         val primary = withContext(Dispatchers.Default) {
             favoriteRepository.ensureDefaults()
             val categories = favoriteRepository.getCategories()
@@ -297,12 +299,12 @@ fun FavoritePage() {
                 content.collections.forEach { addAll(it.items) }
             }.distinctBy { it.id }
             val isMangaMode = appSettingsRepository.isMangaMode.getValue()
-            val lastReadMap = if (activeSortMode == FavoriteSortMode.LAST_READ) {
+            val lastReadMap = if (sortMode == FavoriteSortMode.LAST_READ) {
                 favoriteLastReadMap(allSortItems, readHistoryRepository, isMangaMode)
             } else {
                 emptyMap()
             }
-            val remoteFavoriteOrderMap = if (activeSortMode == FavoriteSortMode.FAVORITED_ORDER) {
+            val remoteFavoriteOrderMap = if (sortMode == FavoriteSortMode.FAVORITED_ORDER) {
                 favoriteSyncRepository.getRemoteFavoriteOrderMap(allSortItems.map { it.id }.toSet())
             } else {
                 emptyMap()
@@ -314,8 +316,8 @@ fun FavoritePage() {
                     content = content,
                     lastReadMap = lastReadMap,
                     remoteFavoriteOrderMap = remoteFavoriteOrderMap,
-                    loadedSortMode = activeSortMode,
-                    loadedSortDescending = activeSortDescending,
+                    loadedSortMode = sortMode,
+                    loadedSortDescending = sortDescending,
                     loadGeneration = generation,
                     supplementaryLoading = true,
                 ),
@@ -340,12 +342,12 @@ fun FavoritePage() {
 
         val supplementary = try {
             withContext(Dispatchers.Default) {
-                val lastReadMap = if (activeSortMode == FavoriteSortMode.LAST_READ) {
+                val lastReadMap = if (sortMode == FavoriteSortMode.LAST_READ) {
                     snapshot.lastReadMap
                 } else {
                     favoriteLastReadMap(primary.second, readHistoryRepository, primary.third)
                 }
-                val remoteFavoriteOrderMap = if (activeSortMode == FavoriteSortMode.FAVORITED_ORDER) {
+                val remoteFavoriteOrderMap = if (sortMode == FavoriteSortMode.FAVORITED_ORDER) {
                     snapshot.remoteFavoriteOrderMap
                 } else {
                     favoriteSyncRepository.getRemoteFavoriteOrderMap(primary.second.map { it.id }.toSet())
@@ -353,6 +355,7 @@ fun FavoritePage() {
                 lastReadMap to remoteFavoriteOrderMap
             }
         } catch (error: Exception) {
+            if (error is CancellationException) throw error
             Logger.e("FavoritePage", "Supplementary favorite metadata failed", error)
             if (loadGeneration.isCurrent(generation)) {
                 state = snapshot.copy(supplementaryLoading = false)
@@ -411,7 +414,7 @@ fun FavoritePage() {
     }
 
     LaunchedEffect(navigator.stack.size, favoriteRepositoryRevision, sortMode, sortDescending) {
-        if (state !is FavoritePageState.Loading) delay(50)
+        if (state !is FavoritePageState.Loading) delay(50.milliseconds)
         reload()
     }
 
@@ -572,52 +575,54 @@ fun FavoritePage() {
             buildFavoriteBatchDownloadScope(content, selectedItemIds, selectedCollectionIds)
         }
     }
-    val knownForumKeys = favoriteForumCounts.mapNotNullTo(mutableSetOf()) { it.forumKey }
-    val normalizedFavoriteForumFilterKeys = selectedFavoriteForumFilterKeys
-        .filterTo(mutableSetOf()) { key -> knownForumKeys.isEmpty() || key in knownForumKeys }
+    val normalizedFavoriteForumFilterKeys = remember(favoriteForumCounts, selectedFavoriteForumFilterKeys) {
+        val knownForumKeys = favoriteForumCounts.mapNotNullTo(mutableSetOf()) { it.forumKey }
+        selectedFavoriteForumFilterKeys.filterTo(mutableSetOf()) { key -> knownForumKeys.isEmpty() || key in knownForumKeys }
+    }
     val categoryBadgeCounts = when {
         searchEnabled -> searchCategoryMatchCounts
         showFavoriteCounts -> favoriteCategoryCounts
         else -> emptyMap()
     }
-    fun matchesForumFilter(item: FavoriteItem): Boolean {
-        return normalizedFavoriteForumFilterKeys.isEmpty() ||
-            favoriteForumKey(item) in normalizedFavoriteForumFilterKeys
-    }
     val resolvedLastReadMap = ready?.lastReadMap.orEmpty()
     val resolvedRemoteFavoriteOrderMap = ready?.remoteFavoriteOrderMap.orEmpty()
     val loadedSortMode = ready?.loadedSortMode ?: sortMode
     val loadedSortDescending = ready?.loadedSortDescending ?: sortDescending
-    val collections = sortCollections(
-        ready?.content?.collections.orEmpty()
-            .map { collection ->
-                if (normalizedFavoriteForumFilterKeys.isEmpty()) {
-                    collection
-                } else {
-                    collection.copy(items = collection.items.filter(::matchesForumFilter))
+    val activeQuery = trimmedSearchQuery.takeIf { searchEnabled }
+    val gridEntries = remember(
+        ready?.content,
+        openedCollectionId,
+        normalizedFavoriteForumFilterKeys,
+        activeQuery,
+        loadedSortMode,
+        loadedSortDescending,
+        resolvedLastReadMap,
+        resolvedRemoteFavoriteOrderMap,
+    ) {
+        val filtering = normalizedFavoriteForumFilterKeys.isNotEmpty()
+        fun matchesForum(item: FavoriteItem) = !filtering || favoriteForumKey(item) in normalizedFavoriteForumFilterKeys
+
+        buildList {
+            if (openedCollection == null) {
+                val collections = ready?.content?.collections.orEmpty().mapNotNull { collection ->
+                    val visible = if (filtering) {
+                        collection.copy(items = collection.items.filter(::matchesForum))
+                    } else collection
+                    visible.takeIf {
+                        (!filtering || it.items.isNotEmpty()) && (activeQuery == null || collectionMatchesQuery(it, activeQuery))
+                    }
                 }
+                sortCollections(
+                    collections, loadedSortMode, loadedSortDescending, resolvedLastReadMap, resolvedRemoteFavoriteOrderMap,
+                ).mapTo(this, FavoriteGridEntry::Collection)
             }
-            .filter { collection ->
-                (normalizedFavoriteForumFilterKeys.isEmpty() || collection.items.isNotEmpty()) &&
-                    (!searchEnabled || collectionMatchesQuery(collection, trimmedSearchQuery))
-            },
-        loadedSortMode,
-        loadedSortDescending,
-        resolvedLastReadMap,
-        resolvedRemoteFavoriteOrderMap,
-    )
-    val items = sortItems(
-        visibleItems.filter {
-            matchesForumFilter(it) && (!searchEnabled || favoriteItemMatchesQuery(it, trimmedSearchQuery))
-        },
-        loadedSortMode,
-        loadedSortDescending,
-        resolvedLastReadMap,
-        resolvedRemoteFavoriteOrderMap,
-    )
-    val gridEntries = buildList {
-        if (openedCollection == null) addAll(collections.map(FavoriteGridEntry::Collection))
-        addAll(items.map(FavoriteGridEntry::Item))
+            val items = visibleItems.filter {
+                matchesForum(it) && (activeQuery == null || favoriteItemMatchesQuery(it, activeQuery))
+            }
+            sortItems(
+                items, loadedSortMode, loadedSortDescending, resolvedLastReadMap, resolvedRemoteFavoriteOrderMap,
+            ).mapTo(this, FavoriteGridEntry::Item)
+        }
     }
 
     Box(Modifier.fillMaxSize().background(colors.creamBackground)) {
@@ -693,10 +698,10 @@ fun FavoritePage() {
                     scope.launch {
                         when (val result = favoriteSyncRunner.resumeInterruptedImport()) {
                             null -> Unit
-                            is me.thenano.yamibo.yamibo_app.favorite.sync.FavoriteSyncRunner.LaunchResult.Started -> {
+                            is FavoriteSyncRunner.LaunchResult.Started -> {
                                 navigator.navigate(IFavoriteSyncProgressScreen(result.runId))
                             }
-                            is me.thenano.yamibo.yamibo_app.favorite.sync.FavoriteSyncRunner.LaunchResult.Rejected -> {
+                            is FavoriteSyncRunner.LaunchResult.Rejected -> {
                                 handleSyncRejected(result)
                             }
                         }
@@ -843,7 +848,7 @@ fun FavoritePage() {
                 selectedCollectionIds = emptySet()
                 showSnackbarMessage(i18n("正在加入下載佇列 {} 項", items.size))
                 appTaskManager.launch(
-                    key = me.thenano.yamibo.yamibo_app.task.AppTaskKey("download:favorite-batch"),
+                    key = AppTaskKey("download:favorite-batch"),
                 ) {
                     try {
                         if (!downloadRepository.isStorageReady()) {
@@ -855,9 +860,8 @@ fun FavoritePage() {
                             enqueueFavoriteBatchDownloads(downloadRepository, rssRepository, items, batchMode)
                         }
                         showSnackbarMessage(favoriteBatchDownloadResultMessage(result))
-                    } catch (error: CancellationException) {
-                        throw error
                     } catch (error: Throwable) {
+                        if (error is CancellationException) throw error
                         showSnackbarMessage(i18n("加入下載佇列失敗：{}", error.message ?: i18n("未知錯誤")))
                     } finally {
                         batchDownloadSubmissionGate.finish()
@@ -1001,10 +1005,10 @@ fun FavoritePage() {
                 showSyncCategoryDialog = false
                 scope.launch {
                     when (val result = favoriteSyncRunner.startImport(categoryId)) {
-                        is me.thenano.yamibo.yamibo_app.favorite.sync.FavoriteSyncRunner.LaunchResult.Started -> {
+                        is FavoriteSyncRunner.LaunchResult.Started -> {
                             navigator.navigate(IFavoriteSyncProgressScreen(result.runId))
                         }
-                        is me.thenano.yamibo.yamibo_app.favorite.sync.FavoriteSyncRunner.LaunchResult.Rejected -> {
+                        is FavoriteSyncRunner.LaunchResult.Rejected -> {
                             handleSyncRejected(result)
                         }
                     }
@@ -1356,36 +1360,34 @@ internal fun sortCollections(
     lastReadMap: Map<Long, Long>,
     remoteFavoriteOrderMap: Map<Long, Long>,
 ): List<FavoriteCollectionWithItems> {
+    if (items.size < 2) return items
     val sorted = when (mode) {
         FavoriteSortMode.DEFAULT -> items.sortedWith(compareBy<FavoriteCollectionWithItems> { it.collection.sortOrder }.thenByDescending { it.collection.createdAt })
-        FavoriteSortMode.UPDATED_AT -> items.sortedByDescending {
-            maxOf(it.collection.updatedAt, it.items.maxOfOrNull(::favoriteItemEffectiveUpdatedAt) ?: 0L)
-        }
+        FavoriteSortMode.UPDATED_AT -> items.map {
+            it to maxOf(it.collection.updatedAt, it.items.maxOfOrNull(::favoriteItemEffectiveUpdatedAt) ?: 0L)
+        }.sortedByDescending { it.second }.map { it.first }
         FavoriteSortMode.FAVORITED_ORDER -> {
             val itemComparator = compareFavoriteItemsByOrder(descending, remoteFavoriteOrderMap)
-            items.sortedWith { left, right ->
-                val leftLead = left.items.sortedWith(itemComparator).firstOrNull()
-                val rightLead = right.items.sortedWith(itemComparator).firstOrNull()
+            items.map { it to it.items.minWithOrNull(itemComparator) }.sortedWith { (left, leftLead), (right, rightLead) ->
                 when {
                     leftLead == null && rightLead == null -> left.collection.name.lowercase().compareTo(right.collection.name.lowercase())
                     leftLead == null -> 1
                     rightLead == null -> -1
                     else -> itemComparator.compare(leftLead, rightLead)
                 }
-            }
+            }.map { it.first }
         }
         FavoriteSortMode.NAME -> items.sortedBy { it.collection.name.lowercase() }
-        FavoriteSortMode.FORUM_NAME -> items.sortedWith(
-            compareBy<FavoriteCollectionWithItems> {
-                it.items
-                    .groupingBy { item -> item.forumName?.lowercase().orEmpty() }
-                    .eachCount()
-                    .maxByOrNull { entry -> entry.value }
-                    ?.key
-                    .orEmpty()
-            }.thenBy { it.collection.name.lowercase() }
-        )
-        FavoriteSortMode.LAST_READ -> items.sortedByDescending { it.items.maxOfOrNull { item -> lastReadMap[item.id] ?: 0L } ?: 0L }
+        FavoriteSortMode.FORUM_NAME -> items.map { group ->
+            val forum = group.items.groupingBy { it.forumName?.lowercase().orEmpty() }
+                .eachCount().maxByOrNull { it.value }?.key.orEmpty()
+            group to forum
+        }.sortedWith(
+            compareBy<Pair<FavoriteCollectionWithItems, String>> { it.second }.thenBy { it.first.collection.name.lowercase() }
+        ).map { it.first }
+        FavoriteSortMode.LAST_READ -> items.map { group ->
+            group to (group.items.maxOfOrNull { lastReadMap[it.id] ?: 0L } ?: 0L)
+        }.sortedByDescending { it.second }.map { it.first }
     }
     return if (mode == FavoriteSortMode.FAVORITED_ORDER || descending) sorted else sorted.reversed()
 }
@@ -1439,7 +1441,7 @@ private fun compareFavoriteItemsByOrder(
 }
 
 private suspend fun readySearchCounts(
-    favoriteRepository: me.thenano.yamibo.yamibo_app.repository.FavoriteStoreRepository,
+    favoriteRepository: FavoriteStoreRepository,
     query: String,
 ): Map<Long, Int> {
     val categories = favoriteRepository.getCategories()
@@ -1452,7 +1454,7 @@ private suspend fun readySearchCounts(
 }
 
 private suspend fun readyFavoriteCounts(
-    favoriteRepository: me.thenano.yamibo.yamibo_app.repository.FavoriteStoreRepository,
+    favoriteRepository: FavoriteStoreRepository,
 ): Map<Long, Int> {
     val categories = favoriteRepository.getCategories()
     return buildMap {
@@ -1467,7 +1469,7 @@ private fun categoryFavoriteCount(content: FavoriteCategoryContent): Int {
 }
 
 private suspend fun readyFavoriteForumCounts(
-    favoriteRepository: me.thenano.yamibo.yamibo_app.repository.FavoriteStoreRepository,
+    favoriteRepository: FavoriteStoreRepository,
 ): List<FavoriteForumFilterOption> {
     return favoriteRepository.getAllFavoriteItems()
         .groupBy(::favoriteForumKey)

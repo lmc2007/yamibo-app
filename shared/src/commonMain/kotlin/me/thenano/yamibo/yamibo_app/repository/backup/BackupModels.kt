@@ -1,13 +1,11 @@
 package me.thenano.yamibo.yamibo_app.repository.backup
 
 import kotlinx.serialization.EncodeDefault
-import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 internal const val CURRENT_BACKUP_SCHEMA_VERSION = 1
 
-@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 internal data class YamiboBackupFile(
     val schemaVersion: Int = CURRENT_BACKUP_SCHEMA_VERSION,
@@ -152,7 +150,6 @@ internal data class BackupReadingState(
     val readingTimeStats: List<BackupReadingTimeStat> = emptyList(),
 )
 
-@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 internal data class BackupThreadReadingHistory(
     val threadId: Long,
@@ -182,7 +179,6 @@ internal data class BackupThreadReadingHistory(
     @EncodeDefault(EncodeDefault.Mode.NEVER) val imageOccurrence: Long? = null,
 )
 
-@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 internal data class BackupImageReadingHistory(
     val postId: Long,

@@ -1,6 +1,5 @@
 package me.thenano.yamibo.yamibo_app.forum.search
 
-import me.thenano.yamibo.yamibo_app.forum.rememberForumThreadOpener
 import YamiboIcons
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
@@ -12,6 +11,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -22,7 +22,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.text.font.FontWeight
@@ -36,21 +41,28 @@ import io.github.littlesurvival.dto.model.ThreadSummary
 import io.github.littlesurvival.dto.page.SearchPage
 import io.github.littlesurvival.dto.value.ForumId
 import io.github.littlesurvival.dto.value.SearchId
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.thenano.yamibo.yamibo_app.*
+import me.thenano.yamibo.yamibo_app.components.input.afterKeyboardDismiss
 import me.thenano.yamibo.yamibo_app.components.navigation.NavigationBackSymbol
 import me.thenano.yamibo.yamibo_app.components.theme.YamiboTheme
 import me.thenano.yamibo.yamibo_app.favorite.*
 import me.thenano.yamibo.yamibo_app.forum.components.PageNavigation
 import me.thenano.yamibo.yamibo_app.forum.components.ThreadCard
+import me.thenano.yamibo.yamibo_app.forum.rememberForumThreadOpener
 import me.thenano.yamibo.yamibo_app.i18n.i18n
 import me.thenano.yamibo.yamibo_app.navigation.IInAppLinkResolvingScreen
 import me.thenano.yamibo.yamibo_app.navigation.LocalNavigator
 import me.thenano.yamibo.yamibo_app.navigation.ScreenId
+import me.thenano.yamibo.yamibo_app.navigation.StatusBarScrollToTop
+import me.thenano.yamibo.yamibo_app.repository.FavoriteStoreRepository
 import me.thenano.yamibo.yamibo_app.thread.detail.rss.IRssSearchSubscriptionDetailScreen
 import me.thenano.yamibo.yamibo_app.userspace.IUserSpaceScreen
-import me.thenano.yamibo.yamibo_app.repository.FavoriteStoreRepository as FavoriteStoreRepositoryType
+import me.thenano.yamibo.yamibo_app.util.auth.refreshFormHash
 import me.thenano.yamibo.yamibo_app.util.state
 
 private sealed interface SearchState {
@@ -89,8 +101,19 @@ fun SearchScreen(fid: ForumId?, screenId: ScreenId) {
     val scope = rememberCoroutineScope()
     val feedbackController = LocalAppFeedbackController.current
     val appSettingsRepository = LocalAppSettingsRepository.current
+    val dismissKeyboard = afterKeyboardDismiss()
     val focusRequester = remember { FocusRequester() }
     var searchFieldPlaced by remember { mutableStateOf(false) }
+    var searchFieldFocused by remember { mutableStateOf(false) }
+
+    val dismissKeyboardOnScroll = remember(dismissKeyboard) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (searchFieldFocused && source == NestedScrollSource.UserInput) dismissKeyboard()
+                return Offset.Zero
+            }
+        }
+    }
 
     var query by remember { mutableStateOf("") }
     var state by remember { mutableStateOf<SearchState>(SearchState.Idle) }
@@ -100,10 +123,10 @@ fun SearchScreen(fid: ForumId?, screenId: ScreenId) {
     val pageHistory = remember { mutableStateListOf<SearchPageSnapshot>() }
     var pendingRssFavorite by remember { mutableStateOf<PendingRssFavorite?>(null) }
     var favoriteDialogCategories by remember {
-        mutableStateOf(emptyList<FavoriteStoreRepositoryType.FavoriteCategory>())
+        mutableStateOf(emptyList<FavoriteStoreRepository.FavoriteCategory>())
     }
     var favoriteCollectionOptions by remember {
-        mutableStateOf(emptyList<FavoriteStoreRepositoryType.FavoriteCollectionOption>())
+        mutableStateOf(emptyList<FavoriteStoreRepository.FavoriteCollectionOption>())
     }
     var favoriteDialogCategorySelection by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var favoriteDialogCollectionSelection by remember { mutableStateOf<Set<Long>>(emptySet()) }
@@ -111,6 +134,7 @@ fun SearchScreen(fid: ForumId?, screenId: ScreenId) {
     val favoriteAddDownloadPromptEnabled = appSettingsRepository.favoriteAddDownloadPromptEnabled.state()
 
     fun navigateThread(thread: ThreadSummary) {
+        dismissKeyboard()
         val board = thread.fid ?: thread.tag?.let(YamiboForum::toForumId) ?: fid
         val neighbors = (state as? SearchState.Success)?.page?.threads.orEmpty().filter {
             (it.fid ?: it.tag?.let(YamiboForum::toForumId) ?: fid) == board
@@ -127,6 +151,7 @@ fun SearchScreen(fid: ForumId?, screenId: ScreenId) {
     }
 
     fun doSearch(page: Int = 1, recordHistory: Boolean = false) {
+        dismissKeyboard()
         if (searchJob?.isActive == true) return
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return
@@ -147,7 +172,8 @@ fun SearchScreen(fid: ForumId?, screenId: ScreenId) {
                 return@launch
             }
 
-            val result = if (page == 1 || currentSearchId == null) {
+            val searchId = currentSearchId
+            val result = if (page == 1 || searchId == null) {
                 authRepository.refreshFormHash().flatMapSuccess { formHash ->
                     forumRepository.fetchSearch(trimmed, fid, formHash)
                 }
@@ -156,7 +182,7 @@ fun SearchScreen(fid: ForumId?, screenId: ScreenId) {
                     state = SearchState.Error(i18n("請先登入後再搜尋"))
                     return@launch
                 }
-                forumRepository.fetchSearchById(trimmed, currentSearchId!!, page)
+                forumRepository.fetchSearchById(trimmed, searchId, page)
             }
             state = when (result) {
                 is YamiboResult.Success -> {
@@ -195,7 +221,6 @@ fun SearchScreen(fid: ForumId?, screenId: ScreenId) {
         val target = FavoriteTargetPayload.RssSearch(
             subscriptionId = result.value,
             title = keyword,
-            coverUrl = null,
         )
         val creationOutcome = try {
             val existingItem = favoriteRepository.findFavoriteItem(target)
@@ -211,6 +236,18 @@ fun SearchScreen(fid: ForumId?, screenId: ScreenId) {
             } else {
                 FavoriteCreationOutcome.AlreadyExisted
             }
+        } catch (cancelled: CancellationException) {
+            // The favorite may already have been committed before the caller was cancelled.
+            if (existingSubscription == null) {
+                try {
+                    withContext(NonCancellable) {
+                        if (favoriteRepository.findFavoriteItem(target) == null) rssRepository.delete(result.value)
+                    }
+                } catch (rollback: Exception) {
+                    cancelled.addSuppressed(rollback)
+                }
+            }
+            throw cancelled
         } catch (error: Throwable) {
             Logger.e("SearchScreen", "Failed to save RSS favorite keyword=$keyword", error)
             if (existingSubscription == null) {
@@ -244,7 +281,6 @@ fun SearchScreen(fid: ForumId?, screenId: ScreenId) {
                 FavoriteTargetPayload.RssSearch(
                     subscriptionId = existingSubscription.id,
                     title = keyword,
-                    coverUrl = null,
                 )
             )
             favoriteDialogCategorySelection = selection.categoryIds
@@ -276,7 +312,7 @@ fun SearchScreen(fid: ForumId?, screenId: ScreenId) {
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    IconButton(onClick = { if (!restorePreviousSearchPage()) navigator.pop() }) {
+                    IconButton(onClick = afterKeyboardDismiss { if (!restorePreviousSearchPage()) navigator.pop() }) {
                         Text(NavigationBackSymbol, color = Color.White, fontSize = 20.sp)
                     }
                     OutlinedTextField(
@@ -286,6 +322,7 @@ fun SearchScreen(fid: ForumId?, screenId: ScreenId) {
                             .weight(1f)
                             .onPlaced { searchFieldPlaced = true }
                             .focusProperties { canFocus = searchFieldPlaced }
+                            .onFocusChanged { searchFieldFocused = it.isFocused }
                             .focusRequester(focusRequester),
                         placeholder = {
                             Text(
@@ -329,6 +366,9 @@ fun SearchScreen(fid: ForumId?, screenId: ScreenId) {
 
             AnimatedContent(
                 targetState = state,
+                modifier = Modifier.weight(1f).fillMaxWidth()
+                    .nestedScroll(dismissKeyboardOnScroll)
+                    .pointerInput(dismissKeyboard) { detectTapGestures { dismissKeyboard() } },
                 transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(150)) },
                 label = "search_screen_content",
             ) { currentState ->
@@ -341,6 +381,7 @@ fun SearchScreen(fid: ForumId?, screenId: ScreenId) {
                         onThreadClick = ::navigateThread,
                         onPageChange = { doSearch(it, recordHistory = true) },
                         onSaveAsRss = {
+                            dismissKeyboard()
                             val keyword = query.trim()
                             val currentState = state as? SearchState.Success
                             if (currentState == null) {
@@ -352,6 +393,7 @@ fun SearchScreen(fid: ForumId?, screenId: ScreenId) {
                             }
                         },
                         onSaveAsRssLongPress = {
+                            dismissKeyboard()
                             val keyword = query.trim()
                             val currentState = state as? SearchState.Success
                             if (currentState == null) {
@@ -472,8 +514,8 @@ private fun SearchResultContent(
 ) {
     val colors = YamiboTheme.colors
     val navigator = LocalNavigator.current
-    val topScrollState = androidx.compose.foundation.lazy.rememberLazyListState()
-    me.thenano.yamibo.yamibo_app.navigation.StatusBarScrollToTop { topScrollState.scrollToItem(0) }
+    val topScrollState = rememberLazyListState()
+    StatusBarScrollToTop { topScrollState.scrollToItem(0) }
     LazyColumn(
         state = topScrollState,
         modifier = Modifier.fillMaxSize(),
